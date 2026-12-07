@@ -22,8 +22,9 @@
     "android": {
       "package": "com.tonedrop.app",
       "adaptiveIcon": {
-        "backgroundColor": "#0E0F13",
-        "foregroundImage": "./assets/android-icon-foreground.png"
+        "backgroundColor": "#0E0E10",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "permissions": [
         "POST_NOTIFICATIONS",
@@ -32,7 +33,13 @@
         "FOREGROUND_SERVICE_DATA_SYNC",
         "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
         "MODIFY_AUDIO_SETTINGS",
-        "ACCESS_NETWORK_STATE"
+        "ACCESS_NETWORK_STATE",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
       ],
       "blockedPermissions": [
         "android.permission.READ_EXTERNAL_STORAGE",
@@ -68,6 +75,12 @@
     ],
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "06ca6790-e08b-40b9-910b-a3ff2395fc15"
+      }
+    },
+    "owner": "johnreyx"
   }
 }

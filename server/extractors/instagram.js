@@ -1,6 +1,7 @@
 // ─── Instagram Media Extractor (Single Photos, Carousels, Videos, Reels, Mixed) ─
 
 const IG_CACHE_TTL_MS = 5 * 60 * 1000;
+const IG_CACHE_MAX_ENTRIES = 20;
 const igResolveCache = new Map();
 
 const IG_DESKTOP_UA =
@@ -300,7 +301,16 @@ async function unrollInstagramUrl(rawUrl) {
 
 function cacheIgResult(shortcode, result) {
   if (shortcode && result && !result.restricted && !result.partial) {
-    igResolveCache.set(shortcode, { data: result, expiresAt: Date.now() + IG_CACHE_TTL_MS });
+    const now = Date.now();
+    for (const [k, v] of igResolveCache) {
+      if (!v || v.expiresAt <= now) igResolveCache.delete(k);
+    }
+    igResolveCache.set(shortcode, { data: result, expiresAt: now + IG_CACHE_TTL_MS });
+    while (igResolveCache.size > IG_CACHE_MAX_ENTRIES) {
+      const oldestKey = igResolveCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      igResolveCache.delete(oldestKey);
+    }
   }
   return result;
 }

@@ -68,13 +68,29 @@ if (process.platform === 'win32') {
 }
 
 // ─── Optimal concurrent fragment count for yt-dlp ────────────────────────────
+const IS_LOW_MEMORY = process.env.LOW_MEMORY_MODE === '1' || Boolean(process.env.RENDER);
 const CPU_CORES = os.cpus().length;
-const CONCURRENT_FRAGMENTS = Math.min(Math.max(CPU_CORES, 4), 8);
+const CONCURRENT_FRAGMENTS = IS_LOW_MEMORY ? 2 : Math.min(Math.max(CPU_CORES, 4), 8);
+const FFMPEG_THREADS = IS_LOW_MEMORY ? '1' : '2';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const FILE_TTL_MS    = 20 * 60 * 1000; // delete files after 20 min
 const JOB_TIMEOUT_MS = 15 * 60 * 1000; // 15 min maximum per conversion (for long/4K videos)
-const MAX_ACTIVE_JOBS = 3;
+const MAX_ACTIVE_JOBS = IS_LOW_MEMORY ? 1 : 3;
+
+function pruneMapCache(map, maxEntries = 30) {
+  const now = Date.now();
+  for (const [k, v] of map) {
+    if (!v || (typeof v.expiresAt === 'number' && v.expiresAt <= now)) {
+      map.delete(k);
+    }
+  }
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 const ALLOWED_PLATFORMS = [
   'youtube.com', 'youtu.be',
   'tiktok.com',
@@ -743,6 +759,7 @@ async function validateMp4File(filePath, job = null, expectAudio = false) {
 
     const ffArgs = [
       '-y',
+      '-threads', FFMPEG_THREADS,
       '-i', filePath,
       '-map', '0:v:0',
       ...(hasAudio ? ['-map', '0:a:0'] : []),
@@ -893,6 +910,8 @@ async function restoreConversions() {
 
 setInterval(() => {
   const now = Date.now();
+  pruneMapCache(conversionCache, 30);
+  pruneMapCache(fileSizeCache, 30);
   for (const job of jobMap.values()) {
     if (job.status === 'processing') {
       jobStore.save(job).catch(logJournalError);
@@ -1215,7 +1234,7 @@ async function executeConversion(job) {
               await new Promise((resolve, reject) => {
                 const ffmpeg = spawn(
                   'ffmpeg',
-                  ['-y', '-i', tempVideoPath, '-vn', '-b:a', '320k', targetAudioPath],
+                  ['-y', '-threads', FFMPEG_THREADS, '-i', tempVideoPath, '-vn', '-b:a', '320k', targetAudioPath],
                   { windowsHide: true }
                 );
                 job.activeChild = ffmpeg;
@@ -1366,6 +1385,7 @@ async function executeConversion(job) {
             await new Promise((resolve, reject) => {
               const ffmpeg = spawn('ffmpeg', [
                 '-y',
+                '-threads', FFMPEG_THREADS,
                 '-i', tempInputPath,
                 '-vn',
                 '-b:a', bitrate,
@@ -1632,6 +1652,7 @@ async function executeConversion(job) {
                 await new Promise((resolve, reject) => {
                   const ffmpeg = spawn('ffmpeg', [
                     '-y',
+                    '-threads', FFMPEG_THREADS,
                     '-i', tempVideoPath,
                     '-vn',
                     '-b:a', bitrate,
@@ -1990,16 +2011,24 @@ app.get('/api/image-proxy', async (req, res) => {
       },
     });
     if (!upstream.ok) {
+      await upstream.body?.cancel?.().catch(() => {});
       return res.status(upstream.status).send('Upstream error');
     }
     const contentType = upstream.headers.get('content-type') || 'image/jpeg';
-    const buf = Buffer.from(await upstream.arrayBuffer());
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'public, max-age=1800');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (upstream.body) {
+      await pipeline(Readable.fromWeb(upstream.body), res);
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
     return res.send(buf);
   } catch {
-    return res.status(502).send('Proxy fetch failed');
+    if (!res.headersSent) {
+      return res.status(502).send('Proxy fetch failed');
+    }
+    res.end();
   }
 });
 
@@ -2310,19 +2339,21 @@ async function fetchRemoteContentLength(targetUrl, referer = '', cookies = '') {
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return null;
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 2500);
+  let r = null;
   try {
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     };
     if (referer) headers.Referer = referer;
     if (cookies) headers.Cookie = cookies;
-    const r = await fetch(targetUrl, { method: 'HEAD', signal: c.signal, headers, redirect: 'follow' });
+    r = await fetch(targetUrl, { method: 'HEAD', signal: c.signal, headers, redirect: 'follow' });
     if (!r.ok) return null;
     const len = Number(r.headers.get('content-length'));
     return Number.isFinite(len) && len > 0 ? len : null;
   } catch {
     return null;
   } finally {
+    r?.body?.cancel?.().catch(() => {});
     clearTimeout(t);
   }
 }
@@ -2407,7 +2438,7 @@ app.post('/api/filesize', async (req, res) => {
   if (!isTikTokUrl(clean) && (isImage || isDirectImageUrl(clean) || (Array.isArray(images) && images.length > 0))) {
     const targets = Array.isArray(images) && images.length > 0 ? images : [clean];
     const sizes = [];
-    const BATCH_SIZE = 6;
+    const BATCH_SIZE = IS_LOW_MEMORY ? 3 : 6;
     for (let i = 0; i < targets.length; i += BATCH_SIZE) {
       const chunk = targets.slice(i, i + BATCH_SIZE);
       const chunkSizes = await Promise.all(chunk.map((u) => fetchRemoteContentLength(u, referer)));
@@ -2423,6 +2454,7 @@ app.post('/api/filesize', async (req, res) => {
       totalImageBytes: totalImageBytes > 0 ? totalImageBytes : null,
     };
     fileSizeCache.set(cacheKey, { data, expiresAt: Date.now() + 15 * 60 * 1000 });
+    pruneMapCache(fileSizeCache, 30);
     return res.json(data);
   }
 

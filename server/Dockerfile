@@ -25,6 +25,9 @@ RUN mkdir -p /app/tmp
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV LOW_MEMORY_MODE=1
+ENV WEB_CONCURRENCY=1
+ENV NODE_OPTIONS="--max-old-space-size=224"
 
 EXPOSE 3000
 

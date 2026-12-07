@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const FB_CACHE_TTL_MS = 5 * 60 * 1000;
+const FB_CACHE_MAX_ENTRIES = 20;
+const IS_LOW_MEMORY = process.env.LOW_MEMORY_MODE === '1' || Boolean(process.env.RENDER);
 const fbResolveCache = new Map();
 
 const TWITTERBOT_UA = 'Twitterbot/1.0';
@@ -449,9 +451,8 @@ function addFbImageCandidate(raw, results, keyIndexMap, options = {}) {
   return true;
 }
 
-function parseJsonPayloadsFromHtml(html) {
-  const payloads = [];
-  if (!html) return payloads;
+function forEachJsonPayloadFromHtml(html, onPayload) {
+  if (!html) return;
 
   const scriptRe = /<script[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let sm;
@@ -474,9 +475,16 @@ function parseJsonPayloadsFromHtml(html) {
       continue;
     }
     try {
-      payloads.push(JSON.parse(body));
+      onPayload(JSON.parse(body));
     } catch {}
   }
+}
+
+function parseJsonPayloadsFromHtml(html) {
+  const payloads = [];
+  forEachJsonPayloadFromHtml(html, (payload) => {
+    payloads.push(payload);
+  });
   return payloads;
 }
 
@@ -858,7 +866,7 @@ function findPhotoNodes(root, targetFbid) {
   return matches.length > 0 ? matches : currMediaMatches;
 }
 
-function extractMediasetAlbumFromHtml(html, expectedSetId = null) {
+function extractMediasetAlbumFromHtml(html, expectedSetId = null, preParsedPayloads = null) {
   const album = {
     photos: [],
     title: '',
@@ -866,9 +874,8 @@ function extractMediasetAlbumFromHtml(html, expectedSetId = null) {
     hasNextPage: false,
     endCursor: null,
   };
-  if (!html) return album;
+  if (!html && !Array.isArray(preParsedPayloads)) return album;
 
-  const payloads = parseJsonPayloadsFromHtml(html);
   const seenObjects = new WeakSet();
 
   const collectEdges = (conn) => {
@@ -926,8 +933,12 @@ function extractMediasetAlbumFromHtml(html, expectedSetId = null) {
     }
   }
 
-  for (const payload of payloads) {
-    walk(payload);
+  if (Array.isArray(preParsedPayloads)) {
+    for (const payload of preParsedPayloads) {
+      walk(payload);
+    }
+  } else {
+    forEachJsonPayloadFromHtml(html, walk);
   }
 
   return album;
@@ -943,7 +954,6 @@ function extractMediasetViewerStep(html, expectedFbid, setId, setPrefix = 'pcb')
   };
   if (!html) return step;
 
-  const payloads = parseJsonPayloadsFromHtml(html);
   const seenObjects = new WeakSet();
   const fullSetToken = setId ? `${setPrefix}.${setId}` : null;
 
@@ -1030,9 +1040,7 @@ function extractMediasetViewerStep(html, expectedFbid, setId, setPrefix = 'pcb')
     }
   }
 
-  for (const payload of payloads) {
-    walk(payload);
-  }
+  forEachJsonPayloadFromHtml(html, walk);
 
   // Strictly reject out-of-scope album spillover when container_story identifies a different post
   if (setPrefix === 'pcb' && setId && step.containerStoryId && step.containerStoryId !== String(setId)) {
@@ -1097,7 +1105,11 @@ export function extractFacebookPostFromHtml(html, target = {}) {
 
   // 1b. Target Album / MediaSet lookup when URL points directly to a media set
   if (target.isAlbumUrl && (target.setId || target.pcbId || target.albumId) && payloads.length > 0) {
-    const album = extractMediasetAlbumFromHtml(html, target.setId || (target.pcbId ? `pcb.${target.pcbId}` : `a.${target.albumId}`));
+    const album = extractMediasetAlbumFromHtml(
+      html,
+      target.setId || (target.pcbId ? `pcb.${target.pcbId}` : `a.${target.albumId}`),
+      payloads
+    );
     if (album.photos.length > 0) {
       for (const p of album.photos) {
         if (p.fbid && !state.knownFbids.includes(String(p.fbid))) {
@@ -1344,9 +1356,18 @@ async function resolveSharedAndCanonicalUrl(startUrl) {
 function cacheFbResult(keys, result) {
   if (!result || result.restricted || result.error) return result;
   if (!result.videoUrl && (!Array.isArray(result.images) || result.images.length === 0)) return result;
-  const entry = { data: result, expiresAt: Date.now() + FB_CACHE_TTL_MS };
+  const now = Date.now();
+  for (const [k, v] of fbResolveCache) {
+    if (!v || v.expiresAt <= now) fbResolveCache.delete(k);
+  }
+  const entry = { data: result, expiresAt: now + FB_CACHE_TTL_MS };
   for (const k of keys) {
     if (k) fbResolveCache.set(k, entry);
+  }
+  while (fbResolveCache.size > FB_CACHE_MAX_ENTRIES) {
+    const oldestKey = fbResolveCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    fbResolveCache.delete(oldestKey);
   }
   return result;
 }
@@ -1360,7 +1381,7 @@ export async function resolveFacebookMedia(rawUrl) {
     return cachedInput.data;
   }
 
-  const { canonicalUrl, crawlerHtml } = await resolveSharedAndCanonicalUrl(inputUrl);
+  let { canonicalUrl, crawlerHtml } = await resolveSharedAndCanonicalUrl(inputUrl);
   if (canonicalUrl !== inputUrl) {
     const cachedCanonical = fbResolveCache.get(canonicalUrl);
     if (cachedCanonical && cachedCanonical.expiresAt > Date.now()) {
@@ -1449,11 +1470,30 @@ export async function resolveFacebookMedia(rawUrl) {
     };
   }
 
+  // Precompute login-wall hints and pcb.<id> refs, then release raw HTML strings to save memory
+  const hasLoginWallText = (h) =>
+    Boolean(
+      h &&
+        (/must log in to continue|log in or sign up to view|you must log in/i.test(h) ||
+          /<title[^>]*>\s*Log in(?:to)? Facebook\s*<\/title>/i.test(h) ||
+          /<meta[^>]*?(?:property|name)=["']og:title["'][^>]*?content=["']Log in(?:to)? Facebook["']/i.test(h))
+    );
+  const sawExplicitLoginWallHtml = hasLoginWallText(crawlerHtml) || hasLoginWallText(desktopHtml);
+  const sawLoginAttemptHtml = Boolean(
+    (crawlerHtml && (crawlerHtml.includes('login.php') || crawlerHtml.includes('login_attempt'))) ||
+      (desktopHtml && (desktopHtml.includes('login.php') || desktopHtml.includes('login_attempt')))
+  );
+  const baseScopedPcbFbids = chosen.pcbId
+    ? [...new Set([...collectScopedPcbFbids(crawlerHtml, chosen.pcbId), ...collectScopedPcbFbids(desktopHtml, chosen.pcbId)])]
+    : [];
+  crawlerHtml = '';
+  desktopHtml = '';
+
   // Helper to fetch full-resolution viewer pages in parallel batches for known fbids
+  const VIEWER_BATCH_SIZE = IS_LOW_MEMORY ? 2 : 4;
   const upgradeFbidsViaViewer = async (fbidsToUpgrade, setToken, setPrefix, setIdVal, seenSet) => {
-    const BATCH_SIZE = 6;
-    for (let i = 0; i < fbidsToUpgrade.length; i += BATCH_SIZE) {
-      const batch = fbidsToUpgrade.slice(i, i + BATCH_SIZE);
+    for (let i = 0; i < fbidsToUpgrade.length; i += VIEWER_BATCH_SIZE) {
+      const batch = fbidsToUpgrade.slice(i, i + VIEWER_BATCH_SIZE);
       const pages = await Promise.allSettled(
         batch.map(async (fbid) => {
           const viewerUrl = setToken
@@ -1558,13 +1598,11 @@ export async function resolveFacebookMedia(rawUrl) {
       }
     }
 
-    const pcbFbids = collectScopedPcbFbids(`${crawlerHtml}\n${desktopHtml}`, chosen.pcbId)
-      .filter((id) => !seenFbids.has(String(id)));
+    const pcbFbids = baseScopedPcbFbids.filter((id) => !seenFbids.has(String(id)));
 
     if (pcbFbids.length > 0) {
-      const BATCH_SIZE = 6;
-      for (let i = 0; i < pcbFbids.length; i += BATCH_SIZE) {
-        const batch = pcbFbids.slice(i, i + BATCH_SIZE);
+      for (let i = 0; i < pcbFbids.length; i += VIEWER_BATCH_SIZE) {
+        const batch = pcbFbids.slice(i, i + VIEWER_BATCH_SIZE);
         const pages = await Promise.allSettled(
           batch.map(async (fbid) => {
             seenFbids.add(String(fbid));
@@ -1650,14 +1688,11 @@ export async function resolveFacebookMedia(rawUrl) {
     chosen.videoThumbnail = desktopExtracted?.videoThumbnail || crawlerExtracted?.videoThumbnail || null;
   }
 
-  const combinedHtml = `${crawlerHtml}\n${desktopHtml}`;
   const hasExplicitLoginWall =
     desktopRedirectedToLogin ||
-    /must log in to continue|log in or sign up to view|you must log in/i.test(combinedHtml) ||
+    sawExplicitLoginWallHtml ||
     /log in(?:to)? facebook/i.test(chosen.title || '') ||
-    /<title[^>]*>\s*Log in(?:to)? Facebook\s*<\/title>/i.test(combinedHtml) ||
-    /<meta[^>]*?(?:property|name)=["']og:title["'][^>]*?content=["']Log in(?:to)? Facebook["']/i.test(combinedHtml) ||
-    ((combinedHtml.includes('login.php') || combinedHtml.includes('login_attempt')) &&
+    (sawLoginAttemptHtml &&
       !chosen.title &&
       !chosen.sawVideoAttachment);
 
