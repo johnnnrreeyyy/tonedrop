@@ -1,0 +1,21 @@
+{
+  "name": "tonedrop",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "node dev.js --tunnel",
+    "start": "node dev.js --tunnel",
+    "tunnel": "node dev.js --tunnel",
+    "lan": "node dev.js --lan",
+    "web": "node dev.js --web",
+    "android": "node dev.js --android",
+    "server": "node server/index.js",
+    "server:tunnel": "node node_modules/localtunnel/bin/lt.js --port 3000",
+    "client": "npm --prefix client start",
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install"
+  },
+  "devDependencies": {
+    "localtunnel": "^2.0.2"
+  }
+}

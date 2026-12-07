@@ -1,0 +1,6 @@
+node_modules/
+.expo/
+dist/
+server/tmp/
+*.log
+.DS_Store
