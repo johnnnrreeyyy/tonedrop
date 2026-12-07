@@ -385,6 +385,10 @@ function friendlyError(stderr, url = '') {
     return `${platform} temporarily blocked this request. Please wait a moment and try again.`;
   }
 
+  if (lower.includes('failed to extract any player response')) {
+    return `${platform} blocked this cloud server request. Add YouTube cookies on the server or try another platform.`;
+  }
+
   if (lower.includes('unable to extract') || lower.includes('unable to download webpage')) {
     return `Could not extract media from this ${platform} link. Please verify the link is public and try again.`;
   }
@@ -499,6 +503,40 @@ async function fetchOpenGraphMeta(targetUrl) {
   return null;
 }
 
+let cachedWritableCookiePath = null;
+function getYtDlpCookieArgs(url = '') {
+  const lower = String(url || '').toLowerCase();
+  if (!lower.includes('youtube.com') && !lower.includes('youtu.be')) return [];
+  if (cachedWritableCookiePath && fsSync.existsSync(cachedWritableCookiePath)) {
+    return ['--cookies', cachedWritableCookiePath];
+  }
+  const writableTarget = path.join(TMP_DIR, '.ytdlp_cookies.txt');
+  try {
+    if (process.env.YTDLP_COOKIES && process.env.YTDLP_COOKIES.trim()) {
+      fsSync.mkdirSync(TMP_DIR, { recursive: true });
+      fsSync.writeFileSync(writableTarget, process.env.YTDLP_COOKIES.trim() + '\n', { mode: 0o600 });
+      cachedWritableCookiePath = writableTarget;
+      return ['--cookies', cachedWritableCookiePath];
+    }
+    const candidates = [
+      process.env.YTDLP_COOKIES_FILE,
+      '/etc/secrets/cookies.txt',
+      '/etc/secrets/youtube_cookies.txt',
+    ].filter(Boolean);
+    for (const src of candidates) {
+      if (fsSync.existsSync(src)) {
+        fsSync.mkdirSync(TMP_DIR, { recursive: true });
+        fsSync.copyFileSync(src, writableTarget);
+        cachedWritableCookiePath = writableTarget;
+        return ['--cookies', cachedWritableCookiePath];
+      }
+    }
+  } catch (err) {
+    console.warn('Could not prepare YouTube cookies file:', err.message);
+  }
+  return [];
+}
+
 function buildArgs(dir, format, url, quality = '') {
   const common = [
     '--no-playlist',
@@ -506,6 +544,7 @@ function buildArgs(dir, format, url, quality = '') {
     '--no-simulate',
     '--no-cache-dir',
     ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
+    ...getYtDlpCookieArgs(url),
     '--newline',
     '--socket-timeout', '15',
     '--max-filesize', '1500M',
@@ -2263,6 +2302,7 @@ app.post('/api/info', async (req, res) => {
       '--no-warnings',
       '--no-cache-dir',
       ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
+      ...getYtDlpCookieArgs(clean),
       '--skip-download',
       '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       '--print', '%(title)s',
