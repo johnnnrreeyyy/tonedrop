@@ -504,6 +504,8 @@ function buildArgs(dir, format, url, quality = '') {
     '--no-playlist',
     '--no-warnings',
     '--no-simulate',
+    '--no-cache-dir',
+    ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
     '--newline',
     '--socket-timeout', '15',
     '--max-filesize', '1500M',
@@ -765,6 +767,8 @@ async function validateMp4File(filePath, job = null, expectAudio = false) {
       ...(hasAudio ? ['-map', '0:a:0'] : []),
       ...(videoCompatible
         ? ['-c:v', 'copy']
+        : IS_LOW_MEMORY
+        ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-x264-params', 'rc-lookahead=0:bframes=0:ref=1', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.1', '-max_muxing_queue_size', '256']
         : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.1']),
       ...(hasAudio
         ? (audioCompatible ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2'])
@@ -2257,6 +2261,8 @@ app.post('/api/info', async (req, res) => {
     const child = spawn(YTDLP, [
       '--no-playlist',
       '--no-warnings',
+      '--no-cache-dir',
+      ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
       '--skip-download',
       '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       '--print', '%(title)s',
@@ -2494,9 +2500,56 @@ app.post('/api/filesize', async (req, res) => {
           },
         };
         fileSizeCache.set(cacheKey, { data, expiresAt: Date.now() + 15 * 60 * 1000 });
+        pruneMapCache(fileSizeCache, 30);
         return res.json(data);
       }
     } catch {}
+  }
+
+  // Fast native HEAD filesize check for cached Facebook / Instagram videos (avoids spawning heavy yt-dlp -J)
+  if (isFacebookUrl(clean)) {
+    try {
+      const fb = await resolveFacebookMedia(clean);
+      if (fb?.videoUrl) {
+        const bytes = await fetchRemoteContentLength(fb.videoUrl, 'https://www.facebook.com/');
+        if (bytes) {
+          const data = {
+            ok: true,
+            isImage: false,
+            sizes: { mp4: { '360p': bytes, '720p': bytes, '1080p': bytes } },
+          };
+          fileSizeCache.set(cacheKey, { data, expiresAt: Date.now() + 15 * 60 * 1000 });
+          pruneMapCache(fileSizeCache, 30);
+          return res.json(data);
+        }
+      }
+    } catch {}
+    return res.json({ ok: false });
+  }
+
+  if (clean.includes('instagram.com') || clean.includes('instagr.am')) {
+    try {
+      const ig = await resolveInstagramMedia(clean);
+      if (ig?.videoUrl) {
+        const bytes = await fetchRemoteContentLength(ig.videoUrl, 'https://www.instagram.com/');
+        if (bytes) {
+          const data = {
+            ok: true,
+            isImage: false,
+            sizes: { mp4: { '360p': bytes, '720p': bytes, '1080p': bytes } },
+          };
+          fileSizeCache.set(cacheKey, { data, expiresAt: Date.now() + 15 * 60 * 1000 });
+          pruneMapCache(fileSizeCache, 30);
+          return res.json(data);
+        }
+      }
+    } catch {}
+    return res.json({ ok: false });
+  }
+
+  // On 512MB low-memory hosts, skip spawning a competing yt-dlp -J process just for optional size labels
+  if (IS_LOW_MEMORY) {
+    return res.json({ ok: false });
   }
 
   try {
@@ -2504,6 +2557,7 @@ app.post('/api/filesize', async (req, res) => {
       const child = spawn(YTDLP, [
         '--no-playlist',
         '--no-warnings',
+        '--no-cache-dir',
         '-J',
         clean,
       ], { windowsHide: true, env: process.env });
@@ -2548,6 +2602,7 @@ app.post('/api/filesize', async (req, res) => {
         },
       };
       fileSizeCache.set(cacheKey, { data, expiresAt: Date.now() + 15 * 60 * 1000 });
+      pruneMapCache(fileSizeCache, 30);
       return res.json(data);
     }
   } catch {}

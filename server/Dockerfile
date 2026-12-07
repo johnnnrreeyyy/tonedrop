@@ -16,7 +16,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --upgrade pip yt-dlp -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip "yt-dlp[default]" -r requirements.txt
 
 COPY index.js job-store.js ./
 COPY extractors ./extractors
@@ -27,7 +27,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 ENV LOW_MEMORY_MODE=1
 ENV WEB_CONCURRENCY=1
-ENV NODE_OPTIONS="--max-old-space-size=224"
+ENV NODE_OPTIONS="--max-old-space-size=192"
 
 EXPOSE 3000
 
