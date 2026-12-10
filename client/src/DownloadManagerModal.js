@@ -229,6 +229,8 @@ export default function DownloadManagerModal({
                   {['failed', 'cancelled'].includes(job.status) &&
                     button('Dismiss', () => onCommand(job.id, 'dismiss'))}
                   {job.status === 'completed' && button('Open File', () => onOpen(job), false, 'primary')}
+                  {job.status === 'completed' &&
+                    button('Delete', () => onCommand(job.id, 'dismiss'), false, 'danger')}
                 </View>
               </View>
             );
