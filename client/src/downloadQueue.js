@@ -26,6 +26,7 @@ export function createQueueItem({
   author,
   thumbnail,
   selectedImageUrl = null,
+  directMediaUrl = null,
   imageIndex = 0,
   priority = 'normal',
 }) {
@@ -38,6 +39,7 @@ export function createQueueItem({
     author: author || '',
     thumbnail: thumbnail || null,
     selectedImageUrl,
+    directMediaUrl,
     imageIndex,
     priority,
     addedAt: Date.now(),

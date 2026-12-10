@@ -1,8 +1,55 @@
 // ─── Instagram Media Extractor (Single Photos, Carousels, Videos, Reels, Mixed) ─
+import fsSync from 'node:fs';
 
 const IG_CACHE_TTL_MS = 5 * 60 * 1000;
 const IG_CACHE_MAX_ENTRIES = 20;
 const igResolveCache = new Map();
+
+function parseCookieHeaderFromText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  // Netscape cookies.txt format (tab-separated)
+  if (trimmed.includes('\t')) {
+    const pairs = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (!clean || clean.startsWith('#')) continue;
+      const cols = clean.split('\t');
+      if (cols.length >= 7 && cols[0].toLowerCase().includes('instagram.com') && cols[5]) {
+        pairs.push(`${cols[5]}=${cols[6] ?? ''}`);
+      }
+    }
+    return pairs.join('; ');
+  }
+  return trimmed.replace(/\r?\n/g, '; ');
+}
+
+export function getInstagramCookieHeader() {
+  const inline = process.env.INSTAGRAM_COOKIES || process.env.IG_COOKIES;
+  if (inline && inline.trim()) {
+    return parseCookieHeaderFromText(inline);
+  }
+  const candidates = [
+    process.env.INSTAGRAM_COOKIES_FILE,
+    process.env.IG_COOKIES_FILE,
+    '/etc/secrets/instagram_cookies.txt',
+  ].filter(Boolean);
+  for (const filePath of candidates) {
+    try {
+      if (fsSync.existsSync(filePath)) {
+        const parsed = parseCookieHeaderFromText(fsSync.readFileSync(filePath, 'utf8'));
+        if (parsed) return parsed;
+      }
+    } catch {}
+  }
+  return '';
+}
+
+function buildIgHeaders(baseHeaders = {}, cookieHeader = '') {
+  if (!cookieHeader) return baseHeaders;
+  return { ...baseHeaders, Cookie: cookieHeader };
+}
 
 const IG_DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -277,7 +324,21 @@ function extractImagesFromMediaNode(item, shortcode, targetUrl) {
   };
 }
 
-async function unrollInstagramUrl(rawUrl) {
+function extractLoginNextUrl(redirectUrl) {
+  try {
+    const parsed = new URL(redirectUrl);
+    if (!parsed.pathname.includes('/accounts/login')) return null;
+    const next = parsed.searchParams.get('next');
+    if (!next) return null;
+    const resolved = new URL(next, 'https://www.instagram.com');
+    if (resolved.hostname.includes('instagram.com') && /\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+/i.test(resolved.pathname)) {
+      return resolved.toString();
+    }
+  } catch {}
+  return null;
+}
+
+async function unrollInstagramUrl(rawUrl, cookieHeader = '') {
   let targetUrl = String(rawUrl || '').trim().replace(/^\.+/, '');
   if (!/^https?:\/\//i.test(targetUrl)) {
     targetUrl = `https://${targetUrl}`;
@@ -289,9 +350,21 @@ async function unrollInstagramUrl(rawUrl) {
       const r = await fetch(targetUrl, {
         signal: c.signal,
         redirect: 'follow',
-        headers: IG_NAVIGATION_HEADERS,
+        headers: buildIgHeaders(IG_NAVIGATION_HEADERS, cookieHeader),
       });
-      if (r.url && !r.url.includes('/accounts/login')) targetUrl = r.url;
+      if (r.url && !r.url.includes('/accounts/login')) {
+        targetUrl = r.url;
+      } else if (r.url) {
+        const nextUrl = extractLoginNextUrl(r.url);
+        if (nextUrl) targetUrl = nextUrl;
+      }
+      if (targetUrl.includes('/share/') && r.ok) {
+        const html = await r.text().catch(() => '');
+        const canonical =
+          html.match(/<link[^>]*rel=["']canonical["'][^>]*href=["'](https:\/\/www\.instagram\.com\/(?:[^"'/]+\/)?(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+[^"']*)["']/i)?.[1] ||
+          html.match(/https:\/\/www\.instagram\.com\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+/i)?.[0];
+        if (canonical) targetUrl = canonical;
+      }
     } catch {} finally {
       clearTimeout(t);
     }
@@ -505,10 +578,23 @@ function parseEmbedHtmlFallback(rawHtml, shortcode, targetUrl) {
 }
 
 export async function resolveInstagramMedia(rawUrl) {
-  const targetUrl = await unrollInstagramUrl(rawUrl);
-  const shortcodeMatch = targetUrl.match(/instagram\.com\/(?:[^/]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+  const envCookieHeader = getInstagramCookieHeader();
+  const targetUrl = await unrollInstagramUrl(rawUrl, envCookieHeader);
+  const isUnresolvedShare = /instagram\.com\/share\//i.test(targetUrl);
+  const shortcodeMatch = isUnresolvedShare
+    ? null
+    : targetUrl.match(/instagram\.com\/(?!share\/)(?:[^/]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
   const shortcode = shortcodeMatch ? shortcodeMatch[1] : null;
   if (!shortcode) {
+    if (isUnresolvedShare) {
+      return {
+        restricted: true,
+        loginWallOnly: true,
+        title: 'Restricted Content',
+        subtitle: 'Unavailable or Login Required',
+        message: 'This Instagram share link requires a login or could not be resolved on the server.',
+      };
+    }
     if (targetUrl.includes('instagram.com/')) {
       return {
         restricted: true,
@@ -532,6 +618,7 @@ export async function resolveInstagramMedia(rawUrl) {
   let bestResult = null;
   let embeddedLsd = null;
   let sawGatedOrLogin = false;
+  let confirmedRestricted = false;
 
   const pickBetter = (candidate) => {
     if (!candidate || candidate.restricted) return;
@@ -551,38 +638,48 @@ export async function resolveInstagramMedia(rawUrl) {
   };
 
   try {
-    // Method 1: Direct post page SSR HTML (Polaris xig_polaris_media returns full carousels, videos, and mixed posts in ~700ms)
-    try {
-      const ssrResp = await fetch(`https://www.instagram.com/p/${shortcode}/`, {
-        signal: controller.signal,
-        headers: IG_NAVIGATION_HEADERS,
-        redirect: 'follow',
-      });
-      if (ssrResp.ok) {
-        if (ssrResp.url?.includes('/accounts/login')) {
-          sawGatedOrLogin = true;
-        } else {
-          const ssrHtml = await ssrResp.text();
-          embeddedLsd =
-            ssrHtml.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
-            ssrHtml.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
-            null;
-          const structured = extractEmbeddedMediaFromHtml(ssrHtml, shortcode, targetUrl);
-          if (structured?.restricted) {
+    // Method 1: Direct post/reel page SSR HTML (Polaris xig_polaris_media returns full carousels, videos, and mixed posts in ~700ms)
+    const isReelUrl = /\/reels?\//i.test(targetUrl);
+    const ssrUrls = isReelUrl
+      ? [`https://www.instagram.com/reel/${shortcode}/`, `https://www.instagram.com/p/${shortcode}/`]
+      : [`https://www.instagram.com/p/${shortcode}/`];
+
+    for (const ssrUrl of ssrUrls) {
+      try {
+        const ssrResp = await fetch(ssrUrl, {
+          signal: controller.signal,
+          headers: buildIgHeaders(IG_NAVIGATION_HEADERS, envCookieHeader),
+          redirect: 'follow',
+        });
+        if (ssrResp.ok) {
+          if (ssrResp.url?.includes('/accounts/login')) {
             sawGatedOrLogin = true;
-          } else if (structured) {
-            pickBetter(structured);
-            if (!structured.partial) {
-              clearTimeout(timer);
-              return cacheIgResult(shortcode, bestResult);
+          } else {
+            const ssrHtml = await ssrResp.text();
+            embeddedLsd =
+              ssrHtml.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+              ssrHtml.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
+              null;
+            const structured = extractEmbeddedMediaFromHtml(ssrHtml, shortcode, targetUrl);
+            if (structured?.restricted) {
+              sawGatedOrLogin = true;
+              confirmedRestricted = true;
+            } else if (structured) {
+              pickBetter(structured);
+              if (!structured.partial) {
+                clearTimeout(timer);
+                return cacheIgResult(shortcode, bestResult);
+              }
             }
-          }
-          if (/isn't available|page not found|sorry, this page/i.test(ssrHtml) && !bestResult) {
-            sawGatedOrLogin = true;
+            if (/isn't available|page not found|sorry, this page/i.test(ssrHtml) && !bestResult) {
+              sawGatedOrLogin = true;
+              confirmedRestricted = true;
+            }
+            break;
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     // Method 2: Public Embed Pages (/embed/captioned/ and /embed/)
     const embedEndpoints = [
@@ -593,15 +690,19 @@ export async function resolveInstagramMedia(rawUrl) {
       try {
         const resp = await fetch(embedUrl, {
           signal: controller.signal,
-          headers: {
+          headers: buildIgHeaders({
             'User-Agent': IG_DESKTOP_UA,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
-          },
+          }, envCookieHeader),
           redirect: 'follow',
         });
 
         if (resp.ok) {
+          if (resp.url?.includes('/accounts/login')) {
+            sawGatedOrLogin = true;
+            continue;
+          }
           const rawHtml = await resp.text();
           if (!embeddedLsd) {
             embeddedLsd =
@@ -613,6 +714,7 @@ export async function resolveInstagramMedia(rawUrl) {
           const structured = extractEmbeddedMediaFromHtml(rawHtml, shortcode, targetUrl);
           if (structured?.restricted) {
             sawGatedOrLogin = true;
+            confirmedRestricted = true;
           } else if (structured) {
             pickBetter(structured);
             if (structured.images.length > 1 || (structured.isVideo && !structured.isImage)) {
@@ -640,22 +742,22 @@ export async function resolveInstagramMedia(rawUrl) {
     // Method 3: Instagram Public GraphQL Endpoint
     try {
       let lsdToken = embeddedLsd;
-      let csrfToken = null;
-      let cookieHeader = '';
+      let csrfToken = envCookieHeader.match(/(?:^|;\s*)csrftoken=([^;]+)/i)?.[1] || null;
+      let cookieHeader = envCookieHeader;
       if (!lsdToken) {
         try {
           const homeResp = await fetch('https://www.instagram.com/', {
             signal: controller.signal,
-            headers: IG_NAVIGATION_HEADERS,
+            headers: buildIgHeaders(IG_NAVIGATION_HEADERS, envCookieHeader),
           });
           if (homeResp.ok) {
             const setCookies = homeResp.headers.getSetCookie?.() || [];
-            const cookiePairs = [];
+            const cookiePairs = envCookieHeader ? [envCookieHeader] : [];
             for (const sc of setCookies) {
               const kv = sc.split(';')[0];
               if (kv) cookiePairs.push(kv);
               const cm = kv.match(/^csrftoken=([^;]+)/i);
-              if (cm) csrfToken = cm[1];
+              if (cm && !csrfToken) csrfToken = cm[1];
             }
             if (cookiePairs.length > 0) cookieHeader = cookiePairs.join('; ');
 
@@ -724,11 +826,11 @@ export async function resolveInstagramMedia(rawUrl) {
     try {
       const apiResp = await fetch(`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`, {
         signal: controller.signal,
-        headers: {
+        headers: buildIgHeaders({
           'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
           'X-IG-App-ID': '936619743392459',
           'Accept': 'application/json',
-        },
+        }, envCookieHeader),
       });
 
       if (apiResp.ok) {
@@ -757,53 +859,57 @@ export async function resolveInstagramMedia(rawUrl) {
     }
 
     // Method 5: Crawler UA OG fallback (only when structured methods yielded nothing)
-    try {
-      const ogResp = await fetch(`https://www.instagram.com/p/${shortcode}/`, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Twitterbot/1.0',
-          'Accept': 'text/html,application/xhtml+xml',
-        },
-        redirect: 'follow',
-      });
-      if (ogResp.ok) {
-        const html = unescapeIgString(await ogResp.text());
-        const ogVideo = html.match(/<meta[^>]*property=["']og:video(?::secure_url)?["'][^>]*content=["']([^"']+)["']/i)?.[1] || null;
-        const ogImage = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1] || null;
-        const ogTitle = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1] || '';
+    const crawlerUAs = ['Twitterbot/1.0', 'WhatsApp/2.23.20.0', 'facebookexternalhit/1.1'];
+    for (const ua of crawlerUAs) {
+      try {
+        const ogResp = await fetch(`https://www.instagram.com/p/${shortcode}/`, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': ua,
+            'Accept': 'text/html,application/xhtml+xml',
+          },
+          redirect: 'follow',
+        });
+        if (ogResp.ok) {
+          const html = unescapeIgString(await ogResp.text());
+          const ogVideo = html.match(/<meta[^>]*property=["']og:video(?::secure_url)?["'][^>]*content=["']([^"']+)["']/i)?.[1] || null;
+          const ogImage = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1] || null;
+          const ogTitle = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1] || '';
 
-        if (ogVideo || (ogImage && isUsefulIgImage(ogImage))) {
-          const isVideo = Boolean(ogVideo) || targetUrl.includes('/reel');
-          const isPhoto = !isVideo && Boolean(ogImage);
-          clearTimeout(timer);
-          return cacheIgResult(shortcode, {
-            id: shortcode,
-            title: ogTitle ? ogTitle.slice(0, 120) : (isPhoto ? 'Instagram Photo' : 'Instagram Reel'),
-            author: 'Instagram',
-            canonicalUrl: targetUrl,
-            videoUrl: ogVideo,
-            videos: ogVideo ? [ogVideo] : [],
-            videoCount: isVideo ? 1 : 0,
-            imageUrl: isPhoto ? ogImage : null,
-            thumbnail: ogImage || null,
-            images: isPhoto && ogImage ? [ogImage] : [],
-            imageCount: isPhoto && ogImage ? 1 : 0,
-            expectedCount: isPhoto && ogImage ? 1 : 0,
-            partial: false,
-            partialMessage: null,
-            mediaType: isVideo ? 'video' : 'single_image',
-            isMixed: false,
-            isImage: isPhoto,
-            isVideo,
-          });
+          if (ogVideo || (ogImage && isUsefulIgImage(ogImage))) {
+            const isVideo = Boolean(ogVideo) || targetUrl.includes('/reel');
+            const isPhoto = !isVideo && Boolean(ogImage);
+            clearTimeout(timer);
+            return cacheIgResult(shortcode, {
+              id: shortcode,
+              title: ogTitle ? ogTitle.slice(0, 120) : (isPhoto ? 'Instagram Photo' : 'Instagram Reel'),
+              author: 'Instagram',
+              canonicalUrl: targetUrl,
+              videoUrl: ogVideo,
+              videos: ogVideo ? [ogVideo] : [],
+              videoCount: isVideo ? 1 : 0,
+              imageUrl: isPhoto ? ogImage : null,
+              thumbnail: ogImage || null,
+              images: isPhoto && ogImage ? [ogImage] : [],
+              imageCount: isPhoto && ogImage ? 1 : 0,
+              expectedCount: isPhoto && ogImage ? 1 : 0,
+              partial: false,
+              partialMessage: null,
+              mediaType: isVideo ? 'video' : 'single_image',
+              isMixed: false,
+              isImage: isPhoto,
+              isVideo,
+            });
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     clearTimeout(timer);
     if (sawGatedOrLogin) {
       return {
         restricted: true,
+        loginWallOnly: !confirmedRestricted,
         title: 'Restricted Content',
         subtitle: 'Unavailable or Login Required',
         message: 'This Instagram post is private, unavailable, or requires an account login.',

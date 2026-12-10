@@ -3,7 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { DownloadTask, File as TransferFile } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Platform } from 'react-native';
-import { getApiUrl } from '../config';
+import { findHealthyApiUrl, getApiUrl } from '../config';
 import { loadActiveDownload, saveActiveDownload } from './backgroundDownload';
 import { getWebUrl, hasImageSignature, IMAGE_MIME_TYPES, isImageExtension } from './imageMedia';
 import { formatGallerySaveError, writeToGallery } from './gallerySave';
@@ -310,11 +310,28 @@ export function classifyRestriction(rawText, url = '') {
   return null;
 }
 
+async function fetchWithApiFailover(path, init = {}) {
+  const baseUrl = await getApiUrl();
+  try {
+    const res = await fetch(`${baseUrl}${path}`, init);
+    return { res, baseUrl };
+  } catch (err) {
+    if (err?.name === 'AbortError' || init?.signal?.aborted || typeof findHealthyApiUrl !== 'function') {
+      throw err;
+    }
+    const nextBaseUrl = await findHealthyApiUrl({ forceRefresh: true }).catch(() => null);
+    if (!nextBaseUrl || nextBaseUrl === baseUrl) {
+      throw err;
+    }
+    const res = await fetch(`${nextBaseUrl}${path}`, init);
+    return { res, baseUrl: nextBaseUrl };
+  }
+}
+
 // ── FAST METADATA PREVIEW (ytmp3 style instant video info) ───────────────────
 export async function fetchVideoInfo(link, { signal } = {}) {
   try {
-    const baseUrl = await getApiUrl();
-    const res = await fetch(`${baseUrl}/api/info`, {
+    const { res } = await fetchWithApiFailover('/api/info', {
       method: 'POST',
       signal,
       headers: {
@@ -346,8 +363,7 @@ export async function fetchVideoInfo(link, { signal } = {}) {
 
 export async function fetchFileSizePreview(link, meta = null, { signal } = {}) {
   try {
-    const baseUrl = await getApiUrl();
-    const res = await fetch(`${baseUrl}/api/filesize`, {
+    const { res } = await fetchWithApiFailover('/api/filesize', {
       method: 'POST',
       signal,
       headers: {
@@ -500,23 +516,34 @@ export async function pollConversionJob(jobId, link, onProgress, apiBase) {
   throw new Error('Conversion timed out on the server.');
 }
 
-export async function prepare(link, format, onProgress, quality, selectedImageUrl, imageIndex) {
+export async function prepare(link, format, onProgress, quality, selectedImageUrl, imageIndex, directMediaUrl = null, mediaTitle = null) {
   pauseRequested = false;
   cancelRequested = false;
-  const baseUrl = await getApiUrl();
+  let baseUrl = await getApiUrl();
 
   // 1. Initiate the conversion job (responds in < 50ms)
   let res;
   try {
-    res = await fetch(`${baseUrl}/api/convert`, {
+    const attempt = await fetchWithApiFailover('/api/convert', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
         ...tunnelHeaders,
       },
-      body: JSON.stringify({ url: link, format, quality, selectedImageUrl, imageIndex, background: Platform.OS !== 'web' }),
+      body: JSON.stringify({
+        url: link,
+        format,
+        quality,
+        selectedImageUrl,
+        imageIndex,
+        ...(directMediaUrl ? { directMediaUrl } : {}),
+        ...(mediaTitle ? { mediaTitle } : {}),
+        background: Platform.OS !== 'web',
+      }),
     });
+    res = attempt.res;
+    baseUrl = attempt.baseUrl;
   } catch (err) {
     throw new Error(`Could not connect to backend server at ${baseUrl}. Ensure the server is running.`);
   }
@@ -905,6 +932,113 @@ export async function downloadDirectTikTokImage(imageUrl, title, onProgress) {
 
     return {
       id: `tt-direct-${stamp}`,
+      title: cleanBaseName(title),
+      ext,
+      fileSize: stat?.size || null,
+      localUri: finalTarget,
+    };
+  } catch (err) {
+    activeDownloadTask = null;
+    await FileSystem.deleteAsync(tempTarget, { idempotent: true }).catch(() => {});
+    if (finalTarget) await FileSystem.deleteAsync(finalTarget, { idempotent: true }).catch(() => {});
+    throw err;
+  }
+}
+
+const INSTAGRAM_CDN_HOST_RE = /(?:^|\.)(?:cdninstagram\.com|fbcdn\.net)$/i;
+
+/** Direct mobile fallback for Instagram photo or MP4 CDN URLs when server IP is blocked by Instagram. */
+export async function downloadDirectInstagramMedia(mediaUrl, format, title, onProgress) {
+  if (Platform.OS === 'web') throw new Error('Direct Instagram download requires mobile.');
+  const validUrl = getWebUrl(mediaUrl);
+  if (!validUrl || !INSTAGRAM_CDN_HOST_RE.test(new URL(validUrl).hostname)) {
+    throw new Error('Invalid Instagram media URL.');
+  }
+  const isVideo = format === 'mp4';
+  if (!isVideo && format !== 'jpg' && format !== 'png' && format !== 'image') {
+    throw new Error('Direct mobile fallback only supports Instagram photos and MP4 videos.');
+  }
+
+  const stamp = Date.now().toString(36);
+  const slug = safeFileSlug(cleanBaseName(title));
+  const tempTarget = `${FileSystem.cacheDirectory}${slug}-${stamp}.tmp`;
+  let finalTarget = null;
+  await FileSystem.deleteAsync(tempTarget, { idempotent: true }).catch(() => {});
+
+  const transferStart = Date.now();
+  let lastReportAt = 0;
+  try {
+    const task = FileSystem.createDownloadResumable(
+      validUrl,
+      tempTarget,
+      {
+        headers: {
+          Referer: 'https://www.instagram.com/',
+          Accept: isVideo ? 'video/mp4,*/*' : 'image/jpeg,image/png,image/webp,image/gif',
+        },
+      },
+      (p) => {
+        if (p.totalBytesExpectedToWrite > 0 && onProgress) {
+          const now = Date.now();
+          const fraction = p.totalBytesWritten / p.totalBytesExpectedToWrite;
+          if (now - lastReportAt >= 150 || fraction >= 1) {
+            lastReportAt = now;
+            const elapsedSec = Math.max(0.2, (now - transferStart) / 1000);
+            const speedBytes = p.totalBytesWritten / elapsedSec;
+            const etaSec =
+              speedBytes > 0
+                ? Math.max(0, Math.round((p.totalBytesExpectedToWrite - p.totalBytesWritten) / speedBytes))
+                : null;
+            onProgress(fraction, {
+              speedBytes,
+              etaSec,
+              downloadedBytes: p.totalBytesWritten,
+              totalBytes: p.totalBytesExpectedToWrite,
+            });
+          }
+        }
+      }
+    );
+    activeDownloadTask = task;
+    const result = await task.downloadAsync();
+    activeDownloadTask = null;
+
+    if (!result || result.status !== 200) {
+      throw new Error(`Instagram media download failed (HTTP ${result?.status || 'unknown'}).`);
+    }
+
+    const contentType = getHeader(result.headers, 'content-type').split(';')[0].trim().toLowerCase();
+    const mimeType = contentType === 'image/apng' ? 'image/png' : contentType;
+    let ext;
+    if (isVideo) {
+      if (mimeType && !mimeType.includes('video') && !mimeType.includes('octet-stream')) {
+        throw new Error('Instagram returned an unexpected response instead of a video.');
+      }
+      ext = 'mp4';
+    } else {
+      ext =
+        mimeType === 'image/png'
+          ? 'png'
+          : mimeType === 'image/webp'
+          ? 'webp'
+          : mimeType === 'image/gif'
+          ? 'gif'
+          : mimeType === 'image/jpeg' || !mimeType
+          ? 'jpg'
+          : null;
+      if (!ext) {
+        throw new Error('Instagram returned an unsupported image format.');
+      }
+    }
+
+    finalTarget = `${FileSystem.cacheDirectory}${slug}-${stamp}.${ext}`;
+    await FileSystem.deleteAsync(finalTarget, { idempotent: true }).catch(() => {});
+    await FileSystem.moveAsync({ from: result.uri, to: finalTarget });
+    await verifyLocalDownloadedFile(finalTarget, ext, 0, isVideo ? null : result.headers);
+    const stat = await FileSystem.getInfoAsync(finalTarget);
+
+    return {
+      id: `ig-direct-${stamp}`,
       title: cleanBaseName(title),
       ext,
       fileSize: stat?.size || null,

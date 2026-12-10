@@ -372,4 +372,78 @@ test('Instagram extractor: single, pure carousel, mixed carousel, gated restrict
   assert.equal(carSizeRes.ok, true);
   assert.equal(carSizes.ok, true);
   assert.equal(carSizes.imageSizes.length, 12);
+
+  // 8. Login-wall redirect on /share/ link unrolls ?next= and client-resolved directMediaUrl works for MP4
+  const { readFile } = await import('node:fs/promises');
+  const SHARE_URL = 'https://www.instagram.com/share/reel/ShareKey1/';
+  const REAL_REEL = 'https://www.instagram.com/reel/UnrolledReel7/';
+  const REEL_MP4_CDN = 'https://scontent.cdninstagram.com/v/t50.2886-16/unrolled_reel.mp4';
+  const tempMp4Path = path.join(jobDirectory, 'fixture.mp4');
+  execFileSync('ffmpeg', [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x160:rate=5:duration=0.4',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart',
+    tempMp4Path,
+  ]);
+  const REAL_MP4_BYTES = await readFile(tempMp4Path);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const reqUrl = String(input);
+    if (reqUrl === SHARE_URL) {
+      return {
+        ok: true,
+        url: 'https://www.instagram.com/accounts/login/?next=%2Freel%2FUnrolledReel7%2F',
+        text: async () => '',
+      };
+    }
+    if (reqUrl === REAL_REEL) {
+      return new Response(
+        polarisHtml([{
+          result: {
+            data: {
+              xig_polaris_media: {
+                code: 'UnrolledReel7',
+                if_not_gated_logged_out: {
+                  code: 'UnrolledReel7',
+                  media_type: 2,
+                  user: { username: 'ig_video' },
+                  caption: { text: 'Unrolled Reel Video' },
+                  video_versions: [{ url: REEL_MP4_CDN, width: 160, height: 160 }],
+                },
+              },
+            },
+          },
+        }]),
+        { status: 200, headers: { 'Content-Type': 'text/html' } }
+      );
+    }
+    if (reqUrl === REEL_MP4_CDN) {
+      return new Response(REAL_MP4_BYTES, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+    }
+    return prevFetch(input, init);
+  };
+
+  const unrolledInfo = await (await fetch(`${baseUrl}/api/info`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: SHARE_URL }),
+  })).json();
+  assert.equal(unrolledInfo.ok, true);
+  assert.equal(unrolledInfo.isVideo, true);
+  assert.equal(unrolledInfo.author, '@ig_video');
+
+  const directConv = await (await fetch(`${baseUrl}/api/convert`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: 'https://www.instagram.com/reel/ClientResolved99/',
+      format: 'mp4',
+      directMediaUrl: REEL_MP4_CDN,
+      mediaTitle: 'Client Resolved Reel',
+    }),
+  })).json();
+  const directJob = await pollUntilDone(baseUrl, directConv.id);
+  assert.equal(directJob.status, 'completed');
+  assert.equal(directJob.title, 'Client Resolved Reel');
+  assert.equal(directJob.ext, 'mp4');
 });

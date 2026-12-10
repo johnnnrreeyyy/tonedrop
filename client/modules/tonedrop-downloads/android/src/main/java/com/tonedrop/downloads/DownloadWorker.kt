@@ -28,6 +28,7 @@ private val imageTypes = mapOf("jpg" to "image/jpeg", "png" to "image/png", "web
 private val validTypes = imageTypes + mapOf("mp3" to "audio/mpeg", "mp4" to "video/mp4")
 private val rangePattern = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
 private val tiktokCdn = Regex("(?:^|\\.)(?:tiktokcdn(?:-us|-eu|-sg|-in)?\\.com|tiktokcdn\\.net|tiktokv\\.com|byteoversea\\.com|ibytedtos\\.com|byteimg\\.com|tikwm\\.com)$", RegexOption.IGNORE_CASE)
+private val instagramCdn = Regex("(?:^|\\.)(?:cdninstagram\\.com|fbcdn\\.net)$", RegexOption.IGNORE_CASE)
 private const val MAX_PHOTO_BYTES = 32L * 1024 * 1024
 
 private class RetryConnection(message: String) : IOException(message)
@@ -126,12 +127,30 @@ internal class DownloadWorker(
     }
   }
 
-  private data class Transfer(val url: String, val ext: String, val size: Long, val direct: Boolean = false)
+  private data class Transfer(val url: String, val ext: String, val size: Long, val direct: Boolean = false, val referer: String? = null)
 
-  private fun directImage(job: JSONObject): Transfer? {
-    val url = runCatching { URL(job.optString("directImageUrl")) }.getOrNull() ?: return null
-    if (job.optString("platform") != "TikTok" || url.protocol != "https" || !tiktokCdn.containsMatchIn(url.host)) return null
-    return Transfer(url.toString(), "jpg", 0L, true)
+  private fun directMedia(job: JSONObject): Transfer? {
+    val platform = job.optString("platform")
+    if (platform == "TikTok") {
+      val url = runCatching { URL(job.optString("directImageUrl")) }.getOrNull() ?: return null
+      if (url.protocol != "https" || !tiktokCdn.containsMatchIn(url.host)) return null
+      return Transfer(url.toString(), "jpg", 0L, true, "https://www.tiktok.com/")
+    }
+    if (platform == "Instagram") {
+      val format = job.optString("format").lowercase()
+      if (format == "mp4") {
+        val url = runCatching { URL(job.optString("directMediaUrl")) }.getOrNull() ?: return null
+        if (url.protocol != "https" || !instagramCdn.containsMatchIn(url.host)) return null
+        return Transfer(url.toString(), "mp4", 0L, true, "https://www.instagram.com/")
+      }
+      if (format in imageTypes) {
+        val raw = job.optString("directImageUrl").ifBlank { job.optString("selectedImageUrl") }
+        val url = runCatching { URL(raw) }.getOrNull() ?: return null
+        if (url.protocol != "https" || !instagramCdn.containsMatchIn(url.host)) return null
+        return Transfer(url.toString(), "jpg", 0L, true, "https://www.instagram.com/")
+      }
+    }
+    return null
   }
 
   private fun getTransfer(initial: JSONObject): Transfer {
@@ -139,9 +158,10 @@ internal class DownloadWorker(
     val serverId = initial.getString("serverId")
     status("initializing")
     val payload = JSONObject().put("clientJobId", serverId)
-    for (field in listOf("url", "format", "quality", "selectedImageUrl", "imageIndex")) {
+    for (field in listOf("url", "format", "quality", "selectedImageUrl", "directMediaUrl", "imageIndex")) {
       if (initial.has(field) && !initial.isNull(field)) payload.put(field, initial.get(field))
     }
+    initial.optString("title").takeIf(String::isNotBlank)?.let { payload.put("mediaTitle", it) }
     var snapshot = fetchJson("$base/api/convert", payload)
     while (true) {
       when (snapshot.optString("status")) {
@@ -153,7 +173,9 @@ internal class DownloadWorker(
           return Transfer("$base/api/file/$serverId", ext, snapshot.optLong("fileSize"))
         }
         "failed" -> {
-          if (!snapshot.optBoolean("restricted")) directImage(initial)?.let { return it }
+          val subtitle = snapshot.optJSONObject("restriction")?.optString("subtitle").orEmpty()
+          val confirmedGated = subtitle == "Gated or Restricted Post" || subtitle == "Private or Deleted Post"
+          if (!snapshot.optBoolean("restricted") || !confirmedGated) directMedia(initial)?.let { return it }
           update { it.put("restartServer", true) }
           throw TransferFailure(snapshot.optString("error", "The server could not prepare this file.").take(220))
         }
@@ -179,18 +201,18 @@ internal class DownloadWorker(
     }
   }
 
-  private fun open(url: String, direct: Boolean = false): HttpURLConnection {
+  private fun open(url: String, direct: Boolean = false, referer: String? = null): HttpURLConnection {
     checkActive()
     val network = context.getSystemService(ConnectivityManager::class.java)
     if (network != null && network.activeNetwork == null) throw RetryConnection("No network is available")
     return (URL(url).openConnection() as HttpURLConnection).also {
-      it.connectTimeout = 12000
-      it.readTimeout = 18000
+      it.connectTimeout = 15000
+      it.readTimeout = if (direct) 18000 else 30000
       it.instanceFollowRedirects = true
       it.setRequestProperty("Accept-Encoding", "identity")
       if (direct) {
-        it.setRequestProperty("Referer", "https://www.tiktok.com/")
-        it.setRequestProperty("Accept", "image/jpeg,image/png,image/webp,image/gif")
+        it.setRequestProperty("Referer", referer ?: "https://www.tiktok.com/")
+        it.setRequestProperty("Accept", "video/mp4,image/jpeg,image/png,image/webp,image/gif,*/*")
         it.setRequestProperty("User-Agent", "Mozilla/5.0")
       } else {
         it.setRequestProperty("Bypass-Tunnel-Reminder", "true")
@@ -226,7 +248,7 @@ internal class DownloadWorker(
     val part = downloadPart(context, id)
     val tag = job.optString("etag").takeIf { job.optString("transferUrl") == source.url && !it.startsWith("W/") }
     val offset = if (!tag.isNullOrBlank()) part.length() else 0L
-    val http = open(source.url, source.direct)
+    val http = open(source.url, source.direct, source.referer)
     try {
       if (offset > 0) {
         http.setRequestProperty("Range", "bytes=$offset-")
@@ -245,10 +267,16 @@ internal class DownloadWorker(
         throw RetryConnection("Restarting an invalid byte range")
       }
       if (code != 200 && code != 206) throw TransferFailure("The file could not be downloaded (HTTP $code).")
-      if (source.direct && !tiktokCdn.containsMatchIn(http.url.host)) throw TransferFailure("The photo redirected to an unsupported source.")
+      val allowedCdn = if (source.referer?.contains("instagram") == true) instagramCdn else tiktokCdn
+      if (source.direct && !allowedCdn.containsMatchIn(http.url.host)) throw TransferFailure("The media redirected to an unsupported source.")
       val mime = http.contentType.orEmpty().substringBefore(';').trim().lowercase().let { if (it == "image/apng") "image/png" else it }
-      val ext = if (source.direct) imageTypes.entries.find { it.value == mime }?.key else source.ext
-      if (ext == null || mime != validTypes[ext]) throw TransferFailure("The download returned an unexpected file type.")
+      val ext = if (source.direct) {
+        if (source.ext == "mp4") "mp4" else imageTypes.entries.find { it.value == mime }?.key
+      } else {
+        source.ext
+      }
+      val validDirectMp4 = source.direct && ext == "mp4" && (mime == "video/mp4" || mime == "application/octet-stream" || mime.isEmpty())
+      if (ext == null || (!validDirectMp4 && mime != validTypes[ext])) throw TransferFailure("The download returned an unexpected file type.")
       val range = if (code == 206) rangePattern.matchEntire(http.getHeaderField("Content-Range").orEmpty()) else null
       val start = if (code == 206) offset else 0L
       if (code == 206 && (range?.groupValues?.get(1)?.toLongOrNull() != start || responseTag != tag)) {

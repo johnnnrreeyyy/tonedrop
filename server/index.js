@@ -514,40 +514,80 @@ async function fetchOpenGraphMeta(targetUrl) {
 }
 
 let cachedWritableCookiePath = null;
+let cachedIgCookiePath = null;
+
+function isValidInstagramCdnUrl(value) {
+  if (typeof value !== 'string' || !/^https:\/\//i.test(value)) return false;
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return (
+      host === 'cdninstagram.com' ||
+      host.endsWith('.cdninstagram.com') ||
+      host === 'fbcdn.net' ||
+      host.endsWith('.fbcdn.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveCookieFile({ inlineEnv, fileCandidates, targetName, cachedPath }) {
+  if (cachedPath && fsSync.existsSync(cachedPath)) {
+    return { path: cachedPath, args: ['--cookies', cachedPath] };
+  }
+  const writableTarget = path.join(TMP_DIR, targetName);
+  if (inlineEnv && inlineEnv.trim()) {
+    const normalizedCookies = inlineEnv
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .trim();
+    fsSync.mkdirSync(TMP_DIR, { recursive: true });
+    fsSync.writeFileSync(writableTarget, normalizedCookies + '\n', { mode: 0o600 });
+    return { path: writableTarget, args: ['--cookies', writableTarget] };
+  }
+  for (const src of fileCandidates.filter(Boolean)) {
+    if (fsSync.existsSync(src)) {
+      fsSync.mkdirSync(TMP_DIR, { recursive: true });
+      fsSync.copyFileSync(src, writableTarget);
+      return { path: writableTarget, args: ['--cookies', writableTarget] };
+    }
+  }
+  return { path: cachedPath, args: [] };
+}
+
 function getYtDlpCookieArgs(url = '') {
   const lower = String(url || '').toLowerCase();
-  if (!lower.includes('youtube.com') && !lower.includes('youtu.be')) return [];
-  if (cachedWritableCookiePath && fsSync.existsSync(cachedWritableCookiePath)) {
-    return ['--cookies', cachedWritableCookiePath];
-  }
-  const writableTarget = path.join(TMP_DIR, '.ytdlp_cookies.txt');
   try {
-    if (process.env.YTDLP_COOKIES && process.env.YTDLP_COOKIES.trim()) {
-      const normalizedCookies = process.env.YTDLP_COOKIES
-        .replace(/\\r\\n/g, '\n')
-        .replace(/\\n/g, '\n')
-        .replace(/\r\n/g, '\n')
-        .trim();
-      fsSync.mkdirSync(TMP_DIR, { recursive: true });
-      fsSync.writeFileSync(writableTarget, normalizedCookies + '\n', { mode: 0o600 });
-      cachedWritableCookiePath = writableTarget;
-      return ['--cookies', cachedWritableCookiePath];
+    if (lower.includes('instagram.com') || lower.includes('instagr.am')) {
+      const res = resolveCookieFile({
+        inlineEnv: process.env.INSTAGRAM_COOKIES || process.env.IG_COOKIES,
+        fileCandidates: [
+          process.env.INSTAGRAM_COOKIES_FILE,
+          process.env.IG_COOKIES_FILE,
+          '/etc/secrets/instagram_cookies.txt',
+        ],
+        targetName: '.ytdlp_ig_cookies.txt',
+        cachedPath: cachedIgCookiePath,
+      });
+      cachedIgCookiePath = res.path;
+      return res.args;
     }
-    const candidates = [
-      process.env.YTDLP_COOKIES_FILE,
-      '/etc/secrets/cookies.txt',
-      '/etc/secrets/youtube_cookies.txt',
-    ].filter(Boolean);
-    for (const src of candidates) {
-      if (fsSync.existsSync(src)) {
-        fsSync.mkdirSync(TMP_DIR, { recursive: true });
-        fsSync.copyFileSync(src, writableTarget);
-        cachedWritableCookiePath = writableTarget;
-        return ['--cookies', cachedWritableCookiePath];
-      }
-    }
+    if (!lower.includes('youtube.com') && !lower.includes('youtu.be')) return [];
+    const res = resolveCookieFile({
+      inlineEnv: process.env.YTDLP_COOKIES,
+      fileCandidates: [
+        process.env.YTDLP_COOKIES_FILE,
+        '/etc/secrets/cookies.txt',
+        '/etc/secrets/youtube_cookies.txt',
+      ],
+      targetName: '.ytdlp_cookies.txt',
+      cachedPath: cachedWritableCookiePath,
+    });
+    cachedWritableCookiePath = res.path;
+    return res.args;
   } catch (err) {
-    console.warn('Could not prepare YouTube cookies file:', err.message);
+    console.warn('Could not prepare cookies file:', err.message);
   }
   return [];
 }
@@ -1026,7 +1066,8 @@ async function executeConversion(job) {
               await fs.writeFile(targetPath, buffer);
               const platform = getPlatformName(url);
               const slideSuffix = typeof imageIndex === 'number' ? ` (Photo ${imageIndex + 1})` : '';
-              job.title = (job.title && !job.title.startsWith('Processing')) ? `${job.title}${slideSuffix}` : `${platform} Photo${slideSuffix}`;
+              const baseTitle = job.mediaTitle || ((job.title && !job.title.startsWith('Processing')) ? job.title : `${platform} Photo`);
+              job.title = `${baseTitle}${slideSuffix}`;
               job.ext = ext;
               job.file = targetPath;
               job.status = 'completed';
@@ -1576,11 +1617,92 @@ async function executeConversion(job) {
       }
     }
 
+    const deliverInstagramVideoStream = async (videoUrl, fallbackTitle) => {
+      job.stage = 'downloading_video';
+      job.progress = 10;
+      const res = await fetch(videoUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Referer': 'https://www.instagram.com/',
+        },
+      });
+      if (!res.ok) return false;
+
+      const tempVideoPath = path.join(dir, format === 'mp3' ? 'temp_video.mp4' : 'media.mp4');
+      await streamResponseToFile(res, tempVideoPath, ({ pct, speed, eta, downloadedBytes, totalBytes }) => {
+        if (pct !== null) job.progress = Math.max(10, Math.min(85, Math.round(pct * 0.85)));
+        job.speed = speed;
+        job.eta = eta;
+        job.downloadedBytes = downloadedBytes;
+        job.totalBytes = totalBytes;
+      });
+
+      if (format === 'mp3') {
+        job.stage = 'transcoding';
+        job.progress = 88;
+        const targetAudioPath = path.join(dir, 'media.mp3');
+        const bitrate = ['128k', '192k', '320k'].includes(quality) ? quality : '320k';
+
+        await new Promise((resolve, reject) => {
+          const ffmpeg = spawn('ffmpeg', [
+            '-y',
+            '-threads', FFMPEG_THREADS,
+            '-i', tempVideoPath,
+            '-vn',
+            '-b:a', bitrate,
+            targetAudioPath,
+          ], { windowsHide: true });
+          job.activeChild = ffmpeg;
+          ffmpeg.on('close', (c) => { job.activeChild = null; c === 0 ? resolve() : reject(new Error('FFmpeg failed')); });
+          ffmpeg.on('error', (e) => { job.activeChild = null; reject(e); });
+        });
+        await fs.unlink(tempVideoPath).catch(() => {});
+
+        job.title = fallbackTitle || 'Instagram Audio';
+        job.ext = 'mp3';
+        job.file = targetAudioPath;
+        job.status = 'completed';
+        job.stage = 'done';
+        job.progress = 100;
+        conversionCache.set(cacheKey, { id, title: job.title, ext: 'mp3', file: targetAudioPath, expiresAt: Date.now() + FILE_TTL_MS });
+        if (releaseSlot) releaseSlot();
+        return true;
+      }
+
+      job.stage = 'validating';
+      job.progress = 96;
+      const check = await validateMp4File(tempVideoPath, job);
+      if (!check.valid) throw new Error(check.reason || 'Invalid MP4 file.');
+      job.hasVideo = check.hasVideo;
+      job.hasAudio = check.hasAudio;
+      job.fileSize = check.size;
+      job.totalBytes = check.size;
+      job.title = fallbackTitle || 'Instagram Video';
+      job.ext = 'mp4';
+      job.file = tempVideoPath;
+      job.status = 'completed';
+      job.stage = 'done';
+      job.progress = 100;
+      conversionCache.set(cacheKey, { id, title: job.title, ext: 'mp4', file: tempVideoPath, fileSize: check.size, expiresAt: Date.now() + FILE_TTL_MS });
+      if (releaseSlot) releaseSlot();
+      return true;
+    };
+
     // ── Instagram Direct Stream Download (bypasses login wall) ───────────────
     if (url.includes('instagram.com') || url.includes('instagr.am')) {
+      if (job.directMediaUrl && (format === 'mp4' || format === 'mp3') && isValidInstagramCdnUrl(job.directMediaUrl)) {
+        try {
+          if (await deliverInstagramVideoStream(job.directMediaUrl, job.mediaTitle)) {
+            return;
+          }
+        } catch (directIgErr) {
+          console.warn('Instagram client-resolved stream failed, falling back to server extractor:', directIgErr?.message || directIgErr);
+        }
+      }
+
       try {
         const ig = await resolveInstagramMedia(url);
-        if (ig?.restricted) {
+        if (ig?.restricted && !ig?.loginWallOnly) {
           job.status = 'failed';
           job.restricted = true;
           job.restriction = {
@@ -1593,7 +1715,7 @@ async function executeConversion(job) {
           if (releaseSlot) releaseSlot();
           return;
         }
-        if (ig) {
+        if (ig && !ig.restricted) {
           const fetchIgImageCandidate = async (imgUrl) => {
             return fetch(imgUrl, {
               headers: {
@@ -1681,75 +1803,8 @@ async function executeConversion(job) {
             return;
           }
 
-          if (ig.videoUrl) {
-            job.stage = 'downloading_video';
-            job.progress = 10;
-            const res = await fetch(ig.videoUrl, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                'Referer': 'https://www.instagram.com/',
-              },
-            });
-            if (res.ok) {
-              const tempVideoPath = path.join(dir, format === 'mp3' ? 'temp_video.mp4' : 'media.mp4');
-              await streamResponseToFile(res, tempVideoPath, ({ pct, speed, eta, downloadedBytes, totalBytes }) => {
-                if (pct !== null) job.progress = Math.max(10, Math.min(85, Math.round(pct * 0.85)));
-                job.speed = speed;
-                job.eta = eta;
-                job.downloadedBytes = downloadedBytes;
-                job.totalBytes = totalBytes;
-              });
-
-              if (format === 'mp3') {
-                job.stage = 'transcoding';
-                job.progress = 88;
-                const targetAudioPath = path.join(dir, 'media.mp3');
-                const bitrate = ['128k', '192k', '320k'].includes(quality) ? quality : '320k';
-
-                await new Promise((resolve, reject) => {
-                  const ffmpeg = spawn('ffmpeg', [
-                    '-y',
-                    '-threads', FFMPEG_THREADS,
-                    '-i', tempVideoPath,
-                    '-vn',
-                    '-b:a', bitrate,
-                    targetAudioPath,
-                  ], { windowsHide: true });
-                  job.activeChild = ffmpeg;
-                  ffmpeg.on('close', (c) => { job.activeChild = null; c === 0 ? resolve() : reject(new Error('FFmpeg failed')); });
-                  ffmpeg.on('error', (e) => { job.activeChild = null; reject(e); });
-                });
-                await fs.unlink(tempVideoPath).catch(() => {});
-
-                job.title = ig.title || 'Instagram Audio';
-                job.ext = 'mp3';
-                job.file = targetAudioPath;
-                job.status = 'completed';
-                job.stage = 'done';
-                job.progress = 100;
-                conversionCache.set(cacheKey, { id, title: job.title, ext: 'mp3', file: targetAudioPath, expiresAt: Date.now() + FILE_TTL_MS });
-                if (releaseSlot) releaseSlot();
-                return;
-              } else {
-                job.stage = 'validating';
-                job.progress = 96;
-                const check = await validateMp4File(tempVideoPath, job);
-                if (!check.valid) throw new Error(check.reason || 'Invalid MP4 file.');
-                job.hasVideo = check.hasVideo;
-                job.hasAudio = check.hasAudio;
-                job.fileSize = check.size;
-                job.totalBytes = check.size;
-                job.title = ig.title || 'Instagram Video';
-                job.ext = 'mp4';
-                job.file = tempVideoPath;
-                job.status = 'completed';
-                job.stage = 'done';
-                job.progress = 100;
-                conversionCache.set(cacheKey, { id, title: job.title, ext: 'mp4', file: tempVideoPath, fileSize: check.size, expiresAt: Date.now() + FILE_TTL_MS });
-                if (releaseSlot) releaseSlot();
-                return;
-              }
-            }
+          if (ig.videoUrl && await deliverInstagramVideoStream(ig.videoUrl, ig.title)) {
+            return;
           }
         }
       } catch (igErr) {
@@ -2171,21 +2226,27 @@ app.post('/api/info', async (req, res) => {
   }
 
   // Fast path 3: Instagram Media (Reels, Videos, Photos)
+  let igLoginRestriction = null;
   if (clean.includes('instagram.com') || clean.includes('instagr.am')) {
     try {
       const ig = await resolveInstagramMedia(clean);
       if (ig?.restricted) {
-        return res.json({
-          ok: false,
-          restricted: true,
-          restriction: {
-            title: ig.title || 'Restricted Content',
-            subtitle: ig.subtitle || 'Content Unavailable',
-            message: ig.message,
-          },
-        });
-      }
-      if (ig && (ig.videoUrl || ig.imageUrl || ig.thumbnail || (ig.images && ig.images.length > 0))) {
+        const restriction = {
+          title: ig.title || 'Restricted Content',
+          subtitle: ig.subtitle || 'Content Unavailable',
+          message: ig.message,
+        };
+        if (!ig.loginWallOnly) {
+          return res.json({
+            ok: false,
+            restricted: true,
+            restriction,
+          });
+        }
+        // On cloud/datacenter IPs, Instagram can redirect anonymous requests to /accounts/login.
+        // Fall through to yt-dlp (with optional server cookies) before reporting login required.
+        igLoginRestriction = restriction;
+      } else if (ig && (ig.videoUrl || ig.imageUrl || ig.thumbnail || (ig.images && ig.images.length > 0))) {
         const photoList = ig.isImage
           ? (ig.images && ig.images.length > 0 ? ig.images : (ig.imageUrl ? [ig.imageUrl] : []))
           : [];
@@ -2217,10 +2278,12 @@ app.post('/api/info', async (req, res) => {
           isVideo: Boolean(ig.isVideo),
         });
       }
-      return res.json({
-        ok: false,
-        error: 'Could not extract downloadable photos or video from this Instagram post. Please make sure the post is public and try again.',
-      });
+      if (!igLoginRestriction) {
+        return res.json({
+          ok: false,
+          error: 'Could not extract downloadable photos or video from this Instagram post. Please make sure the post is public and try again.',
+        });
+      }
     } catch {
       return res.json({
         ok: false,
@@ -2284,30 +2347,32 @@ app.post('/api/info', async (req, res) => {
   }
 
   // Fast path 5: OpenGraph HTML metadata (Instagram, Twitter/X)
-  try {
-    const og = await fetchOpenGraphMeta(clean);
-    if (og && (og.title || og.thumbnail)) {
-      let author = 'Social Media';
-      let isIg = false;
-      if (clean.includes('instagram.com')) { author = 'Instagram'; isIg = true; }
+  if (!igLoginRestriction) {
+    try {
+      const og = await fetchOpenGraphMeta(clean);
+      if (og && (og.title || og.thumbnail)) {
+        let author = 'Social Media';
+        let isIg = false;
+        if (clean.includes('instagram.com')) { author = 'Instagram'; isIg = true; }
 
-      const isIgVideo = isIg && clean.includes('/reel');
-      const isVideo = isIgVideo;
-      const isImage = !isVideo && Boolean(og.thumbnail);
+        const isIgVideo = isIg && clean.includes('/reel');
+        const isVideo = isIgVideo;
+        const isImage = !isVideo && Boolean(og.thumbnail);
 
-      return res.json({
-        ok: true,
-        title: og.title || (isImage ? `${author} Photo` : `${author} Media`),
-        author,
-        thumbnail: og.thumbnail || null,
-        imageUrl: og.thumbnail || null,
-        images: og.thumbnail ? [og.thumbnail] : [],
-        imageCount: og.thumbnail ? 1 : 0,
-        isImage,
-        isVideo,
-      });
-    }
-  } catch {}
+        return res.json({
+          ok: true,
+          title: og.title || (isImage ? `${author} Photo` : `${author} Media`),
+          author,
+          thumbnail: og.thumbnail || null,
+          imageUrl: og.thumbnail || null,
+          images: og.thumbnail ? [og.thumbnail] : [],
+          imageCount: og.thumbnail ? 1 : 0,
+          isImage,
+          isVideo,
+        });
+      }
+    } catch {}
+  }
 
   // Fallback path 6: fast yt-dlp metadata query (YouTube & general video platforms)
   try {
@@ -2362,10 +2427,26 @@ app.post('/api/info', async (req, res) => {
         });
       }
 
+      if (igLoginRestriction) {
+        return res.json({
+          ok: false,
+          restricted: true,
+          restriction: igLoginRestriction,
+        });
+      }
+
       res.json({ ok: false, error: friendlyError(stderr, clean) });
     });
     return;
   } catch {}
+
+  if (igLoginRestriction) {
+    return res.json({
+      ok: false,
+      restricted: true,
+      restriction: igLoginRestriction,
+    });
+  }
 
   if (youtubeOembedStatus === 401) {
     return res.json({
@@ -2669,7 +2750,7 @@ app.post('/api/filesize', async (req, res) => {
 // ── 2. ASYNCHRONOUS INITIALIZE (ytmp3 Phase 1: returns in < 50ms) ─────────────
 // Never blocks the HTTP connection! Guarantees zero 502/504 gateway timeouts.
 app.post('/api/convert', async (req, res) => {
-  let { url, format, quality, selectedImageUrl, imageIndex, clientJobId } = req.body || {};
+  let { url, format, quality, selectedImageUrl, imageIndex, clientJobId, directMediaUrl, mediaTitle } = req.body || {};
   if (clientJobId != null && (typeof clientJobId !== 'string' || !UUID_RE.test(clientJobId))) {
     return res.status(400).json({ error: 'Invalid download ID.' });
   }
@@ -2748,6 +2829,16 @@ app.post('/api/convert', async (req, res) => {
   const id = clientJobId || randomUUID();
   const dir = path.join(TMP_DIR, id);
 
+  const validDirectMediaUrl =
+    (cleanUrl.includes('instagram.com') || cleanUrl.includes('instagr.am')) &&
+    isValidInstagramCdnUrl(directMediaUrl)
+      ? String(directMediaUrl).trim()
+      : null;
+  const cleanMediaTitle =
+    typeof mediaTitle === 'string' && mediaTitle.trim()
+      ? mediaTitle.trim().slice(0, 120)
+      : null;
+
   const job = {
     id,
     background,
@@ -2755,6 +2846,8 @@ app.post('/api/convert', async (req, res) => {
     format,
     quality: cleanQuality,
     selectedImageUrl: selectedImageUrl || null,
+    directMediaUrl: validDirectMediaUrl,
+    mediaTitle: cleanMediaTitle,
     imageIndex: typeof imageIndex === 'number' ? imageIndex : null,
     dir,
     cacheKey,

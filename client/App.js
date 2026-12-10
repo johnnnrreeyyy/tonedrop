@@ -24,6 +24,7 @@ import {
   cancelActiveDownload,
   classifyRestriction,
   deleteLocalMedia,
+  downloadDirectInstagramMedia,
   downloadDirectTikTokImage,
   downloadToDevice,
   fetchFileSizePreview,
@@ -57,12 +58,13 @@ import {
 import { formatPlaybackTime, useAudioPlayer } from './src/useAudioPlayer';
 import { resolvePlaylistTracks } from './src/musicLibrary';
 import ImageViewerModal from './src/ImageViewerModal';
+import { isInstagramCdnUrl, resolveInstagramMediaClient } from './src/instagram';
 import { getLinkHost, getWebUrl, isImageExtension } from './src/imageMedia';
 import MediaLibraryModal from './src/MediaLibraryModal';
 import NowPlayingModal from './src/NowPlayingModal';
 import VideoPlayerModal from './src/VideoPlayerModal';
 import BentoDialogModal, { BentoToast } from './src/BentoDialogModal';
-import { checkServerHealth, findHealthyApiUrl, getApiUrl, saveApiUrl } from './config';
+import { checkServerHealth, discoverHealthyApiUrl, getApiUrl, saveApiUrl } from './config';
 import DownloadManagerModal from './src/DownloadManagerModal';
 import {
   listNativeDownloads, nativeDownloadHistoryEntry, nativeDownloads, parseDownloadLink,
@@ -106,6 +108,7 @@ const hostMatches = (url, ...domains) => {
 };
 const isTikTokLink = (url) => hostMatches(url, 'tiktok.com');
 const isFacebookLink = (url) => hostMatches(url, 'facebook.com', 'fb.watch', 'fb.com', 'fb.me');
+const isInstagramLink = (url) => hostMatches(url, 'instagram.com', 'instagr.am');
 const isTikTokImageHost = (url) =>
   hostMatches(
     url,
@@ -608,17 +611,29 @@ function Main() {
     }
   };
 
-  const refreshServerStatus = async () => {
+  const refreshServerStatus = async (forceRefresh = false) => {
     try {
-      const healthy = await findHealthyApiUrl();
+      const { url: healthy, ok } = await discoverHealthyApiUrl({ forceRefresh });
       setServerUrl(healthy);
-      const health = await checkServerHealth(healthy);
-      setServerOnline(health.ok);
-      return health.ok;
+      setApiBaseUrl(healthy);
+      setServerOnline(ok);
+      return ok;
     } catch {
       setServerOnline(false);
       return false;
     }
+  };
+
+  const busy = status !== 'idle';
+  const uiStateRef = useRef({});
+  uiStateRef.current = {
+    busy,
+    previewMeta,
+    watchingVideoItem,
+    viewingImageItem,
+    mediaLibTab,
+    downloadManagerOpen,
+    nowPlayingSection,
   };
 
   useEffect(() => {
@@ -631,7 +646,7 @@ function Main() {
       }
     });
     getSavedDownloadFolder().then((f) => isMounted && setDownloadFolderUri(f));
-    refreshServerStatus();
+    refreshServerStatus(true);
 
     const clockTimer = setInterval(() => {
       if (!isMounted) return;
@@ -639,12 +654,6 @@ function Main() {
       setClockParts(formatClockParts(d));
       setDateStr(d.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' }).toLowerCase());
     }, 1000);
-
-    // Active heartbeat: auto-reconnects every 5s when offline, steady pulse (20s) when online
-    const intervalMs = serverOnline === true ? 20000 : 5000;
-    const healthTimer = setInterval(() => {
-      if (isMounted) refreshServerStatus();
-    }, intervalMs);
 
     // Recover any interrupted background download on startup or return from background
     const recoverBackgroundJob = async () => {
@@ -703,24 +712,25 @@ function Main() {
 
     recoverBackgroundJob();
 
-    // Recheck server & resume background downloads when returning from lock screen or another app
+    // Recheck server & resume background downloads when returning from lock screen, Wi-Fi/data switch, or another app
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       appStateRef.current = nextState;
       if (nextState === 'background') {
         wasPlayingInBgRef.current = Boolean(audio.isPlaying);
       } else if (nextState === 'active' && isMounted) {
-        refreshServerStatus();
+        refreshServerStatus(true);
         recoverBackgroundJob();
+        const cur = uiStateRef.current;
         if (
           wasPlayingInBgRef.current &&
           audio.currentTrack &&
-          !busy &&
-          !previewMeta &&
-          !watchingVideoItem &&
-          !viewingImageItem &&
-          !mediaLibTab &&
-          !downloadManagerOpen &&
-          !nowPlayingSection
+          !cur.busy &&
+          !cur.previewMeta &&
+          !cur.watchingVideoItem &&
+          !cur.viewingImageItem &&
+          !cur.mediaLibTab &&
+          !cur.downloadManagerOpen &&
+          !cur.nowPlayingSection
         ) {
           setNowPlayingSection('player');
         }
@@ -731,12 +741,18 @@ function Main() {
     return () => {
       isMounted = false;
       clearInterval(clockTimer);
-      clearInterval(healthTimer);
       appStateSub.remove();
     };
-  }, [serverOnline]);
+  }, []);
 
-  const busy = status !== 'idle';
+  // Active heartbeat: checks every 10s when offline, steady 20s pulse when online
+  useEffect(() => {
+    const intervalMs = serverOnline === true ? 20000 : 10000;
+    const healthTimer = setInterval(() => {
+      refreshServerStatus(serverOnline !== true);
+    }, intervalMs);
+    return () => clearInterval(healthTimer);
+  }, [serverOnline]);
 
   const formatSpeedLabel = (speedVal) => {
     if (!speedVal) return null;
@@ -898,8 +914,25 @@ function Main() {
     const controller = new AbortController();
     analyzeAbortRef.current = controller;
     setIsAnalyzing(true);
-    const meta = await fetchVideoInfo(link, { signal: controller.signal });
+    let meta = await fetchVideoInfo(link, { signal: controller.signal });
     if (requestId !== analyzeRequestRef.current || meta?.aborted) return;
+
+    // On mobile, if the server IP was login-walled by Instagram (common on cloud/Render hosts),
+    // resolve the public Instagram post directly from the user's device network.
+    const serverIgSubtitle = meta?.restriction?.subtitle;
+    const isConfirmedServerIgRestriction =
+      serverIgSubtitle === 'Gated or Restricted Post' ||
+      serverIgSubtitle === 'Private or Deleted Post' ||
+      serverIgSubtitle === 'Post Link Required';
+    if (instagram && Platform.OS !== 'web' && !meta?.ok && !isConfirmedServerIgRestriction) {
+      const clientMeta = await resolveInstagramMediaClient(link, { signal: controller.signal });
+      if (requestId !== analyzeRequestRef.current || clientMeta?.aborted) return;
+      if (clientMeta?.ok) {
+        meta = clientMeta;
+      } else if (clientMeta?.restricted && !meta?.restricted) {
+        meta = clientMeta;
+      }
+    }
     setIsAnalyzing(false);
 
     if (meta?.restricted) {
@@ -1137,13 +1170,20 @@ function Main() {
       const image = isPhotoFormat(item.format);
       const platform = getPlatformName(item.url);
       const normalizedFormat = image ? 'image' : item.format;
+      const directImageUrl =
+        image && platform === 'TikTok' && isTikTokImageHost(item.thumbnail)
+          ? item.thumbnail
+          : image && platform === 'Instagram' && isInstagramCdnUrl(item.selectedImageUrl || item.thumbnail)
+          ? (item.selectedImageUrl || item.thumbnail)
+          : null;
       return {
         ...item,
         apiBase,
         platform,
         format: image ? 'jpg' : item.format,
         mediaKey: JSON.stringify([normalizeCompareUrl(item.url), normalizedFormat, item.quality, item.imageIndex ?? null]),
-        directImageUrl: image && platform === 'TikTok' && isTikTokImageHost(item.thumbnail) ? item.thumbnail : null,
+        directImageUrl,
+        directMediaUrl: !image && platform === 'Instagram' && isInstagramCdnUrl(item.directMediaUrl) ? item.directMediaUrl : null,
         downloadFolder: image || item.format === 'mp4' ? null : downloadFolder,
         priority: item.priority === 'high',
         allowDuplicate,
@@ -1171,6 +1211,7 @@ function Main() {
         author: previewMeta?.author || getPlatformName(link),
         thumbnail: imageUrl || previewMeta?.thumbnail,
         selectedImageUrl: isImage && !isTikTokPhoto ? imageUrl : null,
+        directMediaUrl: !isImage && isInstagramLink(link) ? (previewMeta?.directVideoUrl || null) : null,
         imageIndex: isImage ? index : null,
         priority,
       });
@@ -1182,6 +1223,7 @@ function Main() {
     format: targetFormat,
     quality,
     selectedImageUrl,
+    directMediaUrl,
     imageIndex,
     directTikTokImageUrl,
     fallbackTitle,
@@ -1197,19 +1239,38 @@ function Main() {
         onPrepareProgress,
         quality,
         selectedImageUrl,
-        imageIndex
+        imageIndex,
+        directMediaUrl,
+        fallbackTitle
       );
       if (isCancelled()) return null;
       onTransferStart?.();
       const uri = await downloadToDevice(info, onTransferProgress);
       return { info, uri };
     } catch (err) {
-      if (
-        err?.restricted ||
-        err?.paused ||
-        err?.cancelled ||
-        classifyRestriction(err?.message, link)
-      ) {
+      if (err?.paused || err?.cancelled) {
+        throw err;
+      }
+      const igFallbackUrl = isInstagramLink(link)
+        ? (isPhotoFormat(targetFormat) ? selectedImageUrl : targetFormat === 'mp4' ? directMediaUrl : null)
+        : null;
+      const restrictionSub = err?.restriction?.subtitle;
+      const canTryIgDirect =
+        Platform.OS !== 'web' &&
+        isInstagramCdnUrl(igFallbackUrl) &&
+        restrictionSub !== 'Gated or Restricted Post' &&
+        restrictionSub !== 'Private or Deleted Post';
+      if (canTryIgDirect) {
+        onTransferStart?.();
+        const directInfo = await downloadDirectInstagramMedia(
+          igFallbackUrl,
+          targetFormat,
+          fallbackTitle,
+          onTransferProgress
+        );
+        return { info: directInfo, uri: directInfo.localUri };
+      }
+      if (err?.restricted || classifyRestriction(err?.message, link)) {
         throw err;
       }
       if (
@@ -1333,6 +1394,7 @@ function Main() {
               format,
               quality: selectedQuality,
               selectedImageUrl: isImageFormat && !tikTokPhotos ? selectedImageUrl : null,
+              directMediaUrl: !isImageFormat && isInstagramLink(link) ? (previewMeta?.directVideoUrl || null) : null,
               imageIndex: isImageFormat ? slideIdx : null,
               directTikTokImageUrl: isImageFormat && tikTokPhotos ? selectedImageUrl : null,
               fallbackTitle:
@@ -1741,6 +1803,7 @@ function Main() {
         format: qItem.format,
         quality: qItem.quality,
         selectedImageUrl: qItem.selectedImageUrl,
+        directMediaUrl: qItem.directMediaUrl || null,
         imageIndex: qItem.imageIndex,
         directTikTokImageUrl: qItem.thumbnail,
         fallbackTitle: qItem.title || 'TikTok Photo',
@@ -2319,11 +2382,11 @@ function Main() {
   const handleManualRetry = async () => {
     setIsReconnecting(true);
     try {
-      const healthy = await findHealthyApiUrl();
+      const { url: healthy, ok } = await discoverHealthyApiUrl({ forceRefresh: true });
       setServerUrl(healthy);
-      const health = await checkServerHealth(healthy);
-      setServerOnline(health.ok);
-      if (health.ok) {
+      setApiBaseUrl(healthy);
+      setServerOnline(ok);
+      if (ok) {
         setDialog({
           tone: 'success',
           badge: 'SERVER ONLINE',
@@ -2340,7 +2403,7 @@ function Main() {
           message: `Tonedrop could not reach ${healthy}.`,
           note: {
             title: 'How to reconnect',
-            text: '1. Ensure "npm run dev" is running in your PC terminal.\n2. Or open Settings to verify or paste your active tunnel link.',
+            text: '1. On Wi-Fi, ensure "npm run dev" is running in your PC terminal.\n2. On mobile data, wait a few seconds for the cloud server to wake up or verify your server URL in Settings.',
           },
           buttons: [
             { label: 'Open Settings', variant: 'primary', onPress: handleOpenSettings },
@@ -2413,18 +2476,16 @@ function Main() {
 
   const handleResetToAuto = async () => {
     await saveApiUrl('');
+    setSettingsOpen(false);
+    await refreshServerStatus(true);
     const fresh = await getApiUrl();
     setTempUrl(fresh);
-    setServerUrl(fresh);
-    const health = await checkServerHealth(fresh);
-    setServerOnline(health.ok);
-    setSettingsOpen(false);
   };
 
   const handleSaveSettings = async () => {
     await saveApiUrl(tempUrl);
     setSettingsOpen(false);
-    await refreshServerStatus();
+    await refreshServerStatus(true);
   };
 
   const handleTestConnection = async () => {
@@ -4118,7 +4179,7 @@ function Main() {
               />
             </View>
             <Text style={styles.modalDesc}>
-              Configure the Tonedrop backend URL. For College Wi-Fi / Mobile Data, paste your public tunnel URL (https://xxxx.loca.lt) from your terminal.
+              Auto-discovery checks your Wi-Fi local server and cloud server automatically. Paste a custom backend URL here only if you want to override it.
             </Text>
             {Platform.OS === 'android' && !nativeDownloads && (
               <Text style={styles.modalDesc}>Native background controls need a Tonedrop build on Android 10 or later.</Text>
@@ -4129,7 +4190,7 @@ function Main() {
                 style={styles.modalInput}
                 value={tempUrl}
                 onChangeText={setTempUrl}
-                placeholder="https://xxxx.loca.lt"
+                placeholder="https://tonedrop-server.onrender.com"
                 placeholderTextColor={C.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
