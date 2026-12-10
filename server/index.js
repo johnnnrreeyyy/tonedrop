@@ -307,6 +307,16 @@ function classifyRestriction(rawText, url = '') {
   }
 
   // 7. Bot detection / Automated access blocked / Cookies required
+  if (str.includes('failed to extract any player response')) {
+    return {
+      restricted: true,
+      type: 'bot_detection',
+      title: 'Restricted Content',
+      subtitle: 'Access Blocked',
+      message: `${platform} blocked this cloud server request. Add YouTube cookies on the server or try another platform.`,
+    };
+  }
+
   if (
     str.includes('not a bot') ||
     str.includes('bot detection') ||
@@ -513,8 +523,13 @@ function getYtDlpCookieArgs(url = '') {
   const writableTarget = path.join(TMP_DIR, '.ytdlp_cookies.txt');
   try {
     if (process.env.YTDLP_COOKIES && process.env.YTDLP_COOKIES.trim()) {
+      const normalizedCookies = process.env.YTDLP_COOKIES
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim();
       fsSync.mkdirSync(TMP_DIR, { recursive: true });
-      fsSync.writeFileSync(writableTarget, process.env.YTDLP_COOKIES.trim() + '\n', { mode: 0o600 });
+      fsSync.writeFileSync(writableTarget, normalizedCookies + '\n', { mode: 0o600 });
       cachedWritableCookiePath = writableTarget;
       return ['--cookies', cachedWritableCookiePath];
     }
@@ -773,7 +788,7 @@ async function validateMp4File(filePath, job = null, expectAudio = false) {
     !hasAudio || aCodec === 'aac' || aCodec === 'mp3';
   const faststartReady = await hasFaststartMoov(filePath);
 
-  if (videoCompatible && audioCompatible && faststartReady) {
+  if ((videoCompatible || IS_LOW_MEMORY) && audioCompatible && faststartReady) {
     return {
       valid: true,
       hasVideo,
@@ -804,10 +819,8 @@ async function validateMp4File(filePath, job = null, expectAudio = false) {
       '-i', filePath,
       '-map', '0:v:0',
       ...(hasAudio ? ['-map', '0:a:0'] : []),
-      ...(videoCompatible
+      ...(videoCompatible || IS_LOW_MEMORY
         ? ['-c:v', 'copy']
-        : IS_LOW_MEMORY
-        ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-x264-params', 'rc-lookahead=0:bframes=0:ref=1', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.1', '-max_muxing_queue_size', '256']
         : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.1']),
       ...(hasAudio
         ? (audioCompatible ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2'])
@@ -1273,11 +1286,12 @@ async function executeConversion(job) {
               job.stage = 'transcoding';
               job.progress = 88;
               const targetAudioPath = path.join(dir, 'media.mp3');
+              const bitrate = ['128k', '192k', '320k'].includes(quality) ? quality : '320k';
 
               await new Promise((resolve, reject) => {
                 const ffmpeg = spawn(
                   'ffmpeg',
-                  ['-y', '-threads', FFMPEG_THREADS, '-i', tempVideoPath, '-vn', '-b:a', '320k', targetAudioPath],
+                  ['-y', '-threads', FFMPEG_THREADS, '-i', tempVideoPath, '-vn', '-b:a', bitrate, targetAudioPath],
                   { windowsHide: true }
                 );
                 job.activeChild = ffmpeg;
@@ -2314,7 +2328,7 @@ app.post('/api/info', async (req, res) => {
 
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 8000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     child.stdout.on('data', (d) => (stdout += d.toString()));
     child.stderr.on('data', (d) => (stderr += d.toString()));
     child.on('close', (code) => {
@@ -2598,6 +2612,8 @@ app.post('/api/filesize', async (req, res) => {
         '--no-playlist',
         '--no-warnings',
         '--no-cache-dir',
+        ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
+        ...getYtDlpCookieArgs(clean),
         '-J',
         clean,
       ], { windowsHide: true, env: process.env });
@@ -2843,13 +2859,16 @@ app.post('/api/audio-stream', async (req, res) => {
     const child = spawn(YTDLP, [
       '--no-playlist',
       '--no-warnings',
+      '--no-cache-dir',
+      ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
+      ...getYtDlpCookieArgs(cleanUrl),
       '-f', 'bestaudio[ext=m4a]/bestaudio/best',
       '-g',
       cleanUrl,
     ], { windowsHide: true, env: process.env });
 
     let stdout = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 6500);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     child.stdout.on('data', (d) => (stdout += d.toString()));
     child.on('close', (code) => {
       clearTimeout(timer);
