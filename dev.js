@@ -2,6 +2,24 @@ import { spawn, execSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
+import os from 'node:os';
+
+const PRODUCTION_SERVER_URL = 'https://tonedrop-server.onrender.com';
+
+function detectLanIp() {
+  try {
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+      for (const net of entries || []) {
+        if (net && net.family === 'IPv4' && !net.internal && /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(net.address)) {
+          return net.address;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+const currentLanIp = detectLanIp();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rawArgs = process.argv.slice(2);
@@ -71,7 +89,7 @@ function cleanup(code) {
   try {
     fs.writeFileSync(
       path.join(__dirname, 'client', 'active-tunnel.json'),
-      JSON.stringify({ url: null }, null, 2)
+      JSON.stringify({ url: PRODUCTION_SERVER_URL }, null, 2) + '\n'
     );
   } catch {}
   process.exitCode = code;
@@ -178,9 +196,11 @@ function startHeartbeat(url) {
 
 function saveActiveUrl(url) {
   try {
+    const payload = { url: url || PRODUCTION_SERVER_URL };
+    if (currentLanIp) payload.lanIp = currentLanIp;
     fs.writeFileSync(
       path.join(__dirname, 'client', 'active-tunnel.json'),
-      JSON.stringify({ url }, null, 2)
+      JSON.stringify(payload, null, 2) + '\n'
     );
   } catch {}
 }

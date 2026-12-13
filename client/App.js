@@ -487,6 +487,41 @@ function Main() {
   const commandNativeDownload = async (id, action) => {
     setNativeDownloadError('');
     try {
+      if (action === 'retry' && Platform.OS !== 'web' && nativeDownloads) {
+        const currentJob = nativeJobs.find((item) => item.id === id);
+        if (currentJob && isInstagramLink(currentJob.url)) {
+          const clientMeta = await resolveInstagramMediaClient(currentJob.url).catch(() => null);
+          const isImg = isPhotoFormat(currentJob.format);
+          const idx = Number.isInteger(currentJob.imageIndex) ? currentJob.imageIndex : 0;
+          const freshImageUrl = isImg
+            ? (clientMeta?.images?.[idx] || clientMeta?.imageUrl || clientMeta?.thumbnail || null)
+            : null;
+          const freshVideoUrl = !isImg ? (clientMeta?.directVideoUrl || null) : null;
+          if ((isImg && isInstagramCdnUrl(freshImageUrl)) || (!isImg && isInstagramCdnUrl(freshVideoUrl))) {
+            const apiBase = (await getApiUrl())?.replace(/\/+$/, '');
+            const retryPayload = {
+              url: currentJob.url,
+              format: currentJob.format,
+              quality: currentJob.quality || '720p',
+              title: clientMeta?.title || currentJob.title,
+              author: clientMeta?.author || currentJob.author || 'Instagram',
+              thumbnail: freshImageUrl || clientMeta?.thumbnail || currentJob.thumbnail || null,
+              selectedImageUrl: isImg ? freshImageUrl : null,
+              directImageUrl: isImg ? freshImageUrl : null,
+              directMediaUrl: freshVideoUrl,
+              imageIndex: isImg ? idx : null,
+              apiBase: getWebUrl(apiBase) ? apiBase : currentJob.apiBase,
+              platform: 'Instagram',
+              mediaKey: currentJob.mediaKey || JSON.stringify([normalizeCompareUrl(currentJob.url), isImg ? 'image' : currentJob.format, currentJob.quality || '720p', currentJob.imageIndex ?? null]),
+              downloadFolder: currentJob.downloadFolder || null,
+              priority: Boolean(currentJob.priority),
+              allowDuplicate: false,
+            };
+            await nativeDownloads.enqueue(JSON.stringify([retryPayload]));
+            return;
+          }
+        }
+      }
       await nativeDownloads.command(id, action);
     } catch {
       setNativeDownloadError('Android could not start this action. Keep Tonedrop open and try again.');
@@ -917,19 +952,27 @@ function Main() {
     let meta = await fetchVideoInfo(link, { signal: controller.signal });
     if (requestId !== analyzeRequestRef.current || meta?.aborted) return;
 
-    // On mobile, if the server IP was login-walled by Instagram (common on cloud/Render hosts),
-    // resolve the public Instagram post directly from the user's device network.
+    // On mobile, if the server IP was login-walled by Instagram (common on cloud/Render hosts)
+    // or only returned OpenGraph metadata without a video stream, resolve directly from the device network.
     const serverIgSubtitle = meta?.restriction?.subtitle;
     const isConfirmedServerIgRestriction =
       serverIgSubtitle === 'Gated or Restricted Post' ||
       serverIgSubtitle === 'Private or Deleted Post' ||
       serverIgSubtitle === 'Post Link Required';
-    if (instagram && Platform.OS !== 'web' && !meta?.ok && !isConfirmedServerIgRestriction) {
+    const needsClientIgVideo = Boolean(meta?.isVideo && !meta?.directVideoUrl);
+    if (instagram && Platform.OS !== 'web' && !isConfirmedServerIgRestriction && (!meta?.ok || needsClientIgVideo || meta?.metadataOnly)) {
       const clientMeta = await resolveInstagramMediaClient(link, { signal: controller.signal });
       if (requestId !== analyzeRequestRef.current || clientMeta?.aborted) return;
       if (clientMeta?.ok) {
-        meta = clientMeta;
-      } else if (clientMeta?.restricted && !meta?.restricted) {
+        const clientHasMoreImages = (clientMeta.images?.length || 0) > (meta?.images?.length || 0);
+        if (!meta?.ok || clientMeta.directVideoUrl || clientHasMoreImages) {
+          meta = {
+            ...clientMeta,
+            title: clientMeta.title || meta?.title || 'Instagram Media',
+            thumbnail: clientMeta.thumbnail || meta?.thumbnail || null,
+          };
+        }
+      } else if (clientMeta?.restricted && !meta?.restricted && !meta?.ok) {
         meta = clientMeta;
       }
     }
@@ -1166,24 +1209,49 @@ function Main() {
     const apiBase = (await getApiUrl())?.replace(/\/+$/, '');
     if (!getWebUrl(apiBase)) throw new Error('Set a Tonedrop server address in Settings.');
     const downloadFolder = await getSavedDownloadFolder();
+
+    const igClientCache = new Map();
+    if (Platform.OS !== 'web') {
+      for (const item of items) {
+        if (!isInstagramLink(item.url)) continue;
+        const image = isPhotoFormat(item.format);
+        const hasValidDirect = image
+          ? isInstagramCdnUrl(item.selectedImageUrl || item.thumbnail)
+          : isInstagramCdnUrl(item.directMediaUrl);
+        if (hasValidDirect || igClientCache.has(item.url)) continue;
+        const resolved = await resolveInstagramMediaClient(item.url).catch(() => null);
+        igClientCache.set(item.url, resolved?.ok ? resolved : null);
+      }
+    }
+
     const payload = items.map((item) => {
       const image = isPhotoFormat(item.format);
       const platform = getPlatformName(item.url);
       const normalizedFormat = image ? 'image' : item.format;
+      const clientIg = platform === 'Instagram' ? igClientCache.get(item.url) : null;
+      const idx = Number.isInteger(item.imageIndex) ? item.imageIndex : 0;
+      const resolvedIgImage = image && clientIg
+        ? (clientIg.images?.[idx] || clientIg.imageUrl || clientIg.thumbnail || null)
+        : null;
+      const resolvedIgVideo = !image && clientIg ? (clientIg.directVideoUrl || null) : null;
+      const effectiveSelectedImage = item.selectedImageUrl || resolvedIgImage || null;
+      const effectiveDirectMedia = item.directMediaUrl || resolvedIgVideo || null;
       const directImageUrl =
         image && platform === 'TikTok' && isTikTokImageHost(item.thumbnail)
           ? item.thumbnail
-          : image && platform === 'Instagram' && isInstagramCdnUrl(item.selectedImageUrl || item.thumbnail)
-          ? (item.selectedImageUrl || item.thumbnail)
+          : image && platform === 'Instagram' && isInstagramCdnUrl(effectiveSelectedImage || item.thumbnail)
+          ? (effectiveSelectedImage || item.thumbnail)
           : null;
       return {
         ...item,
+        title: (clientIg?.title && (!item.title || item.title.includes('&#'))) ? clientIg.title : item.title,
+        selectedImageUrl: effectiveSelectedImage,
         apiBase,
         platform,
         format: image ? 'jpg' : item.format,
         mediaKey: JSON.stringify([normalizeCompareUrl(item.url), normalizedFormat, item.quality, item.imageIndex ?? null]),
         directImageUrl,
-        directMediaUrl: !image && platform === 'Instagram' && isInstagramCdnUrl(item.directMediaUrl) ? item.directMediaUrl : null,
+        directMediaUrl: !image && platform === 'Instagram' && isInstagramCdnUrl(effectiveDirectMedia) ? effectiveDirectMedia : null,
         downloadFolder: image || item.format === 'mp4' ? null : downloadFolder,
         priority: item.priority === 'high',
         allowDuplicate,

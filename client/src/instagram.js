@@ -2,6 +2,16 @@ import { Platform } from 'react-native';
 
 const IG_DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const IG_NAVIGATION_HEADERS = {
+  'User-Agent': IG_DESKTOP_UA,
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+};
 
 const IG_FORBIDDEN_SUBTREE_KEYS = new Set([
   'polaris_ordered_timeline_connection',
@@ -36,16 +46,32 @@ export function isInstagramCdnUrl(value) {
   }
 }
 
-function unescapeIgString(s) {
+function decodeHtmlEntities(s) {
   if (!s) return '';
   return String(s)
-    .replace(/\\\\\//g, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\u0026/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+    })
+    .replace(/&#([0-9]+);/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+    })
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function unescapeIgString(s) {
+  if (!s) return '';
+  return decodeHtmlEntities(
+    String(s)
+      .replace(/\\\\\//g, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\u0026/g, '&')
+  ).trim();
 }
 
 function isUsefulIgImage(u) {
@@ -179,10 +205,11 @@ function extractImagesFromMediaNode(item, shortcode, targetUrl) {
 
   let videoUrl = getBestIgVideoUrl(item);
   const imageUrl = getBestIgImageUrl(item);
-  const caption =
+  const caption = decodeHtmlEntities(
     item.caption?.text ||
     item.edge_media_to_caption?.edges?.[0]?.node?.text ||
-    (videoUrl ? 'Instagram Reel' : 'Instagram Post');
+    (videoUrl ? 'Instagram Reel' : 'Instagram Post')
+  ).trim();
   const author = item.user?.username
     ? `@${item.user.username}`
     : item.owner?.username
@@ -507,7 +534,7 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
     if (signal.aborted) return { aborted: true };
     signal.addEventListener('abort', onAbort, { once: true });
   }
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), 16000);
 
   try {
     const targetUrl = await unrollInstagramUrlClient(rawUrl, controller.signal);
@@ -521,6 +548,7 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
     if (!shortcode) return null;
 
     let bestResult = null;
+    let embeddedLsd = null;
     const pickBetter = (candidate) => {
       if (!candidate || candidate.restricted || !candidate.ok) return;
       if (!bestResult) {
@@ -548,14 +576,16 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
         const resp = await fetch(ssrUrl, {
           signal: controller.signal,
           redirect: 'follow',
-          headers: {
-            'User-Agent': IG_DESKTOP_UA,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-          },
+          headers: IG_NAVIGATION_HEADERS,
         });
         if (resp.ok && !resp.url?.includes('/accounts/login')) {
           const html = await resp.text();
+          if (!embeddedLsd) {
+            embeddedLsd =
+              html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+              html.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
+              null;
+          }
           const structured = extractEmbeddedMediaFromHtml(html, shortcode, targetUrl);
           if (structured?.restricted) return structured;
           if (structured?.ok) {
@@ -566,10 +596,17 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
       } catch {}
     }
 
-    const embedEndpoints = [
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-      `https://www.instagram.com/p/${shortcode}/embed/`,
-    ];
+    const embedEndpoints = isReelUrl
+      ? [
+          `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/reel/${shortcode}/embed/`,
+          `https://www.instagram.com/p/${shortcode}/embed/`,
+        ]
+      : [
+          `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/p/${shortcode}/embed/`,
+        ];
     for (const embedUrl of embedEndpoints) {
       try {
         const resp = await fetch(embedUrl, {
@@ -583,6 +620,12 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
         });
         if (resp.ok && !resp.url?.includes('/accounts/login')) {
           const rawHtml = await resp.text();
+          if (!embeddedLsd) {
+            embeddedLsd =
+              rawHtml.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+              rawHtml.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
+              null;
+          }
           const structured = extractEmbeddedMediaFromHtml(rawHtml, shortcode, targetUrl);
           if (structured?.restricted) return structured;
           if (structured?.ok) {
@@ -601,25 +644,96 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
       } catch {}
     }
 
+    // Method 3: Instagram Public GraphQL Endpoint
     try {
-      const apiResp = await fetch(`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
-          'X-IG-App-ID': '936619743392459',
-          'Accept': 'application/json',
-        },
-      });
-      if (apiResp.ok && (apiResp.headers.get('content-type') || '').includes('application/json')) {
-        const data = await apiResp.json();
-        const item = data?.items?.[0] || data?.graphql?.shortcode_media || data?.data?.xdt_shortcode_media;
-        const parsed = extractImagesFromMediaNode(item, shortcode, targetUrl);
-        if (parsed?.ok) {
-          pickBetter(parsed);
-          if (parsed.images.length > 1 || (parsed.isVideo && !parsed.isImage)) return bestResult;
+      let lsdToken = embeddedLsd;
+      if (!lsdToken) {
+        try {
+          const homeResp = await fetch('https://www.instagram.com/', {
+            signal: controller.signal,
+            headers: IG_NAVIGATION_HEADERS,
+          });
+          if (homeResp.ok) {
+            const homeHtml = await homeResp.text();
+            lsdToken =
+              homeHtml.match(/"LSD",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+              homeHtml.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
+              null;
+          }
+        } catch {}
+      }
+
+      if (lsdToken) {
+        const docIds = ['8845758582119845', '10015901848480474'];
+        for (const docId of docIds) {
+          try {
+            const gqlBody = new URLSearchParams({
+              lsd: lsdToken,
+              variables: JSON.stringify({ shortcode }),
+              doc_id: docId,
+            });
+            const gqlResp = await fetch('https://www.instagram.com/graphql/query', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'User-Agent': IG_DESKTOP_UA,
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'X-IG-App-ID': '936619743392459',
+                'X-FB-LSD': lsdToken,
+                'X-ASBD-ID': '129477',
+                'Sec-Fetch-Site': 'same-origin',
+                'Origin': 'https://www.instagram.com',
+                'Referer': `https://www.instagram.com/p/${shortcode}/`,
+                'Accept': '*/*',
+              },
+              body: gqlBody.toString(),
+            });
+            if (gqlResp.ok && (gqlResp.headers.get('content-type') || '').includes('application/json')) {
+              const gData = await gqlResp.json();
+              const media =
+                gData?.data?.xdt_shortcode_media ||
+                gData?.data?.shortcode_media ||
+                gData?.data?.xdt_api__v1__media__shortcode__web_info?.items?.[0];
+              const parsed = extractImagesFromMediaNode(media, shortcode, targetUrl);
+              if (parsed?.ok) {
+                pickBetter(parsed);
+                if (parsed.images.length > 1 || (parsed.isVideo && !parsed.isImage)) {
+                  return bestResult;
+                }
+              }
+            }
+          } catch {}
         }
       }
     } catch {}
+
+    const webApiUrls = isReelUrl
+      ? [
+          `https://www.instagram.com/reel/${shortcode}/?__a=1&__d=dis`,
+          `https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`,
+        ]
+      : [`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`];
+    for (const webApiUrl of webApiUrls) {
+      try {
+        const apiResp = await fetch(webApiUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+            'X-IG-App-ID': '936619743392459',
+            'Accept': 'application/json',
+          },
+        });
+        if (apiResp.ok && (apiResp.headers.get('content-type') || '').includes('application/json')) {
+          const data = await apiResp.json();
+          const item = data?.items?.[0] || data?.graphql?.shortcode_media || data?.data?.xdt_shortcode_media;
+          const parsed = extractImagesFromMediaNode(item, shortcode, targetUrl);
+          if (parsed?.ok) {
+            pickBetter(parsed);
+            if (parsed.images.length > 1 || (parsed.isVideo && !parsed.isImage)) return bestResult;
+          }
+        }
+      } catch {}
+    }
 
     if (bestResult) return bestResult;
 
@@ -660,6 +774,7 @@ export async function resolveInstagramMediaClient(rawUrl, { signal } = {}) {
               isMixed: false,
               isImage: isPhoto,
               isVideo,
+              metadataOnly: Boolean(isVideo && !ogVideo),
               clientResolved: true,
             };
           }

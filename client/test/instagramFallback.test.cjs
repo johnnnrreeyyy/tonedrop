@@ -85,9 +85,56 @@ test('client Instagram resolver extracts public reel when server is login-walled
   assert.equal(resolved.canonicalUrl, 'https://www.instagram.com/reel/RealReel99/');
 });
 
-test('App.js falls back to client Instagram resolver on mobile when server returns login wall', () => {
+test('client Instagram resolver uses GraphQL fallback and decodes numeric HTML entities', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const REEL_URL = 'https://www.instagram.com/reel/GraphReel77/';
+  const VIDEO_CDN = 'https://scontent-lax3-1.cdninstagram.com/v/t50.2886-16/graphql_reel.mp4';
+  const THUMB_CDN = 'https://scontent-lax3-1.cdninstagram.com/v/t51.2885-15/graphql_thumb.jpg';
+
+  globalThis.fetch = async (url, init) => {
+    const reqUrl = String(url);
+    if (reqUrl === 'https://www.instagram.com/') {
+      return new Response('<html><script>{"LSD",[],{"token":"lsd_tok_123"}}</script></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    if (reqUrl.includes('/graphql/query') && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        data: {
+          xdt_shortcode_media: {
+            shortcode: 'GraphReel77',
+            video_url: VIDEO_CDN,
+            display_url: THUMB_CDN,
+            owner: { username: 'sonu_visuals' },
+            edge_media_to_caption: { edges: [{ node: { text: 'Sonu Visuals &#x2601;&#xfe0f; Reel' } }] },
+          },
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (reqUrl.includes('/accounts/login') || reqUrl.includes('/reel/') || reqUrl.includes('/p/')) {
+      return { ok: true, url: 'https://www.instagram.com/accounts/login/', text: async () => '' };
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  const ig = loadModule('src/instagram.js', {
+    'react-native': { Platform: { OS: 'android' } },
+  });
+
+  const resolved = await ig.resolveInstagramMediaClient(REEL_URL);
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.directVideoUrl, VIDEO_CDN);
+  assert.equal(resolved.author, '@sonu_visuals');
+  assert.equal(resolved.title, 'Sonu Visuals ☁️ Reel');
+});
+
+test('App.js falls back to client Instagram resolver on mobile when server returns login wall or metadata-only', () => {
   const appSource = readFileSync(path.join(__dirname, '..', 'App.js'), 'utf8');
   assert.match(appSource, /resolveInstagramMediaClient\(link/);
+  assert.match(appSource, /needsClientIgVideo/);
   assert.match(appSource, /downloadDirectInstagramMedia\(/);
   assert.match(appSource, /directMediaUrl/);
 });

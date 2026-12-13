@@ -504,8 +504,21 @@ async function fetchOpenGraphMeta(targetUrl) {
     const title = titleMatch ? titleMatch[1].trim() : null;
     const thumbnail = imgMatch ? imgMatch[1].trim() : null;
     if (title || thumbnail) {
+      const decodeTitle = (raw) =>
+        String(raw || '')
+          .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+            const cp = Number.parseInt(hex, 16);
+            return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+          })
+          .replace(/&#([0-9]+);/g, (_, dec) => {
+            const cp = Number.parseInt(dec, 10);
+            return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+          })
+          .replace(/&amp;/g, '&')
+          .replace(/&#39;|&apos;/g, "'")
+          .replace(/&quot;/g, '"');
       return {
-        title: title ? title.replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"') : '',
+        title: title ? decodeTitle(title) : '',
         thumbnail: thumbnail ? thumbnail.replace(/&amp;/g, '&') : null,
       };
     }
@@ -2264,6 +2277,7 @@ app.post('/api/info', async (req, res) => {
           title: ig.title,
           author: ig.author || 'Instagram',
           canonicalUrl: ig.canonicalUrl || clean,
+          directVideoUrl: ig.videoUrl || null,
           thumbnail: ig.thumbnail || photoList[0] || ig.imageUrl || null,
           imageUrl: ig.isImage ? (photoList[0] || ig.imageUrl || null) : null,
           images: photoList,
@@ -2276,6 +2290,7 @@ app.post('/api/info', async (req, res) => {
           isMixed,
           isImage: Boolean(ig.isImage),
           isVideo: Boolean(ig.isVideo),
+          metadataOnly: Boolean(ig.metadataOnly || (ig.isVideo && !ig.videoUrl)),
         });
       }
       if (!igLoginRestriction) {
@@ -2369,6 +2384,7 @@ app.post('/api/info', async (req, res) => {
           imageCount: og.thumbnail ? 1 : 0,
           isImage,
           isVideo,
+          metadataOnly: Boolean(isVideo),
         });
       }
     } catch {}

@@ -81,16 +81,32 @@ export function clearInstagramResolveCache() {
   igResolveCache.clear();
 }
 
-function unescapeIgString(s) {
+function decodeHtmlEntities(s) {
   if (!s) return '';
   return String(s)
-    .replace(/\\\\\//g, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\u0026/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+    })
+    .replace(/&#([0-9]+);/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+    })
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function unescapeIgString(s) {
+  if (!s) return '';
+  return decodeHtmlEntities(
+    String(s)
+      .replace(/\\\\\//g, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\u0026/g, '&')
+  ).trim();
 }
 
 function isUsefulIgImage(u) {
@@ -224,10 +240,11 @@ function extractImagesFromMediaNode(item, shortcode, targetUrl) {
 
   let videoUrl = getBestIgVideoUrl(item);
   const imageUrl = getBestIgImageUrl(item);
-  const caption =
+  const caption = decodeHtmlEntities(
     item.caption?.text ||
     item.edge_media_to_caption?.edges?.[0]?.node?.text ||
-    (videoUrl ? 'Instagram Reel' : 'Instagram Post');
+    (videoUrl ? 'Instagram Reel' : 'Instagram Post')
+  ).trim();
   const author = item.user?.username
     ? `@${item.user.username}`
     : item.owner?.username
@@ -682,10 +699,17 @@ export async function resolveInstagramMedia(rawUrl) {
     }
 
     // Method 2: Public Embed Pages (/embed/captioned/ and /embed/)
-    const embedEndpoints = [
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-      `https://www.instagram.com/p/${shortcode}/embed/`,
-    ];
+    const embedEndpoints = isReelUrl
+      ? [
+          `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/reel/${shortcode}/embed/`,
+          `https://www.instagram.com/p/${shortcode}/embed/`,
+        ]
+      : [
+          `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+          `https://www.instagram.com/p/${shortcode}/embed/`,
+        ];
     for (const embedUrl of embedEndpoints) {
       try {
         const resp = await fetch(embedUrl, {
@@ -823,35 +847,43 @@ export async function resolveInstagramMedia(rawUrl) {
     } catch {}
 
     // Method 4: Instagram Web API (?__a=1&__d=dis)
-    try {
-      const apiResp = await fetch(`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`, {
-        signal: controller.signal,
-        headers: buildIgHeaders({
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
-          'X-IG-App-ID': '936619743392459',
-          'Accept': 'application/json',
-        }, envCookieHeader),
-      });
+    const webApiUrls = isReelUrl
+      ? [
+          `https://www.instagram.com/reel/${shortcode}/?__a=1&__d=dis`,
+          `https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`,
+        ]
+      : [`https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`];
+    for (const webApiUrl of webApiUrls) {
+      try {
+        const apiResp = await fetch(webApiUrl, {
+          signal: controller.signal,
+          headers: buildIgHeaders({
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+            'X-IG-App-ID': '936619743392459',
+            'Accept': 'application/json',
+          }, envCookieHeader),
+        });
 
-      if (apiResp.ok) {
-        const contentType = apiResp.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const data = await apiResp.json();
-          const item =
-            data?.items?.[0] ||
-            data?.graphql?.shortcode_media ||
-            data?.data?.xdt_shortcode_media;
-          const parsed = extractImagesFromMediaNode(item, shortcode, targetUrl);
-          if (parsed) {
-            pickBetter(parsed);
-            if (parsed.images.length > 1 || (parsed.isVideo && !parsed.isImage)) {
-              clearTimeout(timer);
-              return cacheIgResult(shortcode, bestResult);
+        if (apiResp.ok) {
+          const contentType = apiResp.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const data = await apiResp.json();
+            const item =
+              data?.items?.[0] ||
+              data?.graphql?.shortcode_media ||
+              data?.data?.xdt_shortcode_media;
+            const parsed = extractImagesFromMediaNode(item, shortcode, targetUrl);
+            if (parsed) {
+              pickBetter(parsed);
+              if (parsed.images.length > 1 || (parsed.isVideo && !parsed.isImage)) {
+                clearTimeout(timer);
+                return cacheIgResult(shortcode, bestResult);
+              }
             }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     if (bestResult) {
       clearTimeout(timer);
@@ -899,6 +931,7 @@ export async function resolveInstagramMedia(rawUrl) {
               isMixed: false,
               isImage: isPhoto,
               isVideo,
+              metadataOnly: Boolean(isVideo && !ogVideo),
             });
           }
         }

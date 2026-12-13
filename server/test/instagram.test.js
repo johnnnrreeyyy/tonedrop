@@ -431,6 +431,37 @@ test('Instagram extractor: single, pure carousel, mixed carousel, gated restrict
   assert.equal(unrolledInfo.ok, true);
   assert.equal(unrolledInfo.isVideo, true);
   assert.equal(unrolledInfo.author, '@ig_video');
+  assert.equal(unrolledInfo.directVideoUrl, REEL_MP4_CDN);
+  assert.equal(unrolledInfo.metadataOnly, false);
+
+  // OG-only Instagram Reel (no og:video) marks metadataOnly=true and decodes numeric HTML entities
+  const OG_ONLY_REEL = 'https://www.instagram.com/reel/OgOnlyReel5/';
+  const OG_THUMB = 'https://scontent.cdninstagram.com/v/t51.2885-15/og_only_thumb.jpg';
+  const beforeOgMock = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const reqUrl = String(input);
+    if (reqUrl.startsWith(baseUrl) || reqUrl === REEL_MP4_CDN) return beforeOgMock(input, init);
+    const ua = String(init?.headers?.['User-Agent'] || '');
+    if (ua.includes('Twitterbot') || ua.includes('WhatsApp')) {
+      return new Response(
+        `<html><head><meta property="og:title" content="Sonu Visuals &#x2601;&#xfe0f; on Instagram:" /><meta property="og:image" content="${OG_THUMB}" /></head></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } }
+      );
+    }
+    return { ok: true, url: 'https://www.instagram.com/accounts/login/', text: async () => '' };
+  };
+
+  const ogOnlyInfo = await (await fetch(`${baseUrl}/api/info`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: OG_ONLY_REEL }),
+  })).json();
+  globalThis.fetch = beforeOgMock;
+  assert.equal(ogOnlyInfo.ok, true);
+  assert.equal(ogOnlyInfo.isVideo, true);
+  assert.equal(ogOnlyInfo.directVideoUrl, null);
+  assert.equal(ogOnlyInfo.metadataOnly, true);
+  assert.equal(ogOnlyInfo.title, 'Sonu Visuals ☁️ on Instagram:');
 
   const directConv = await (await fetch(`${baseUrl}/api/convert`, {
     method: 'POST',
