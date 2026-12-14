@@ -54,6 +54,23 @@ function resolveYtDlp() {
 
 const YTDLP = resolveYtDlp();
 
+function spawnYtDlp(args, options) {
+  if (/\.(?:m|c)?js$/i.test(YTDLP)) {
+    return spawn(process.execPath, [YTDLP, ...args], options);
+  }
+  return spawn(YTDLP, args, options);
+}
+
+const NODE_MAJOR_VERSION = Number(String(process.versions.node || '0').split('.')[0]) || 0;
+function getYtDlpJsRuntimeArgs() {
+  return NODE_MAJOR_VERSION >= 22 ? ['--js-runtimes', `node:${process.execPath}`] : [];
+}
+
+function isYouTubeUrl(url = '') {
+  const lower = String(url || '').toLowerCase();
+  return lower.includes('youtube.com') || lower.includes('youtu.be');
+}
+
 // Ensure ffmpeg & python paths are present in process.env.PATH on Windows
 if (process.platform === 'win32') {
   const extraPaths = [
@@ -200,17 +217,93 @@ function getPlatformName(url, rawText) {
   return 'The platform';
 }
 
-function classifyRestriction(rawText, url = '') {
-  const str = String(rawText || '').toLowerCase();
-  if (!str) return null;
+function parseYtDlpStderr(rawText) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const errorLines = [];
+  const warningLines = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^ERROR:/i.test(line)) errorLines.push(line);
+    else if (/^WARNING:/i.test(line)) warningLines.push(line);
+  }
+  return {
+    errorText: errorLines.join('\n').toLowerCase(),
+    warningText: warningLines.join('\n').toLowerCase(),
+    hasErrorLines: errorLines.length > 0,
+  };
+}
+
+function buildYouTubeBlockedMessage(platform, fullStr, cookieInfo = null) {
+  if (platform === 'YouTube' && cookieInfo?.malformed) {
+    return {
+      subtitle: 'Invalid Cookies Format',
+      message:
+        'The server YouTube cookies file is not valid tab-separated Netscape format. Re-export using Export (not space-converted text) and redeploy.',
+    };
+  }
+  if (
+    platform === 'YouTube' &&
+    (fullStr.includes('cookies are no longer valid') || fullStr.includes('rotated in the browser'))
+  ) {
+    return {
+      subtitle: 'Cookies Expired',
+      message:
+        'YouTube rejected or rotated the server cookies. Export fresh cookies from a new Incognito window (then close it), update the server secret file, and redeploy.',
+    };
+  }
+  if (platform === 'YouTube' && cookieInfo?.configured) {
+    if (!cookieInfo.hasAuthCookies) {
+      return {
+        subtitle: 'Cookies Missing Auth',
+        message:
+          'The server YouTube cookies file is missing required login cookies (LOGIN_INFO/SAPISID). Re-export Netscape cookies while signed into YouTube in an Incognito window and redeploy.',
+      };
+    }
+    if (
+      fullStr.includes('not a bot') ||
+      fullStr.includes('bot detection') ||
+      fullStr.includes('use --cookies')
+    ) {
+      return {
+        subtitle: 'Cookies Expired',
+        message:
+          'YouTube rejected or rotated the server cookies (bot check triggered). Export fresh cookies from a new Incognito window (then close it), update the server secret file, and redeploy.',
+      };
+    }
+    return {
+      subtitle: 'Access Blocked',
+      message:
+        'YouTube blocked this cloud server request even with cookies (cookies may have expired/rotated, or Render IP/yt-dlp needs an update). Export fresh Incognito cookies and redeploy with Clear build cache.',
+    };
+  }
+  if (fullStr.includes('failed to extract any player response')) {
+    return {
+      subtitle: 'Access Blocked',
+      message: `${platform} blocked this cloud server request. Add YouTube cookies on the server or try another platform.`,
+    };
+  }
+  return {
+    subtitle: 'Access Blocked',
+    message: `${platform} blocked automated access or requires an account login to view this post. Try another link.`,
+  };
+}
+
+function classifyRestriction(rawText, url = '', cookieInfo = null) {
+  const fullStr = String(rawText || '').toLowerCase();
+  if (!fullStr) return null;
   const platform = getPlatformName(url, rawText);
+  const { errorText, hasErrorLines } = parseYtDlpStderr(rawText);
+  const primaryStr = hasErrorLines ? errorText : fullStr;
+  const playerResponseFailed = primaryStr.includes('failed to extract any player response');
+  const checkStr = playerResponseFailed ? fullStr : primaryStr;
 
   // 1. Age-restricted (18+ requirement / account confirmation)
   if (
-    str.includes('confirm your age') ||
-    str.includes('age-restricted') ||
-    str.includes('inappropriate for some users') ||
-    str.includes('requires age verification')
+    checkStr.includes('confirm your age') ||
+    checkStr.includes('age-restricted') ||
+    checkStr.includes('inappropriate for some users') ||
+    checkStr.includes('requires age verification')
   ) {
     return {
       restricted: true,
@@ -223,10 +316,10 @@ function classifyRestriction(rawText, url = '') {
 
   // 2. Private content (Authorized viewers only)
   if (
-    str.includes('private video') ||
-    str.includes('private post') ||
-    str.includes('granted access') ||
-    str.includes('this is a private video')
+    checkStr.includes('private video') ||
+    checkStr.includes('private post') ||
+    checkStr.includes('granted access') ||
+    checkStr.includes('this is a private video')
   ) {
     return {
       restricted: true,
@@ -239,10 +332,10 @@ function classifyRestriction(rawText, url = '') {
 
   // 3. Members-only content (Channel/Group membership required)
   if (
-    str.includes('members-only') ||
-    str.includes('members only') ||
-    str.includes('join this channel') ||
-    str.includes('channel\'s members')
+    checkStr.includes('members-only') ||
+    checkStr.includes('members only') ||
+    checkStr.includes('join this channel') ||
+    checkStr.includes('channel\'s members')
   ) {
     return {
       restricted: true,
@@ -255,11 +348,11 @@ function classifyRestriction(rawText, url = '') {
 
   // 4. Region-restricted videos (Geoblocked due to country licensing)
   if (
-    str.includes('available in your country') ||
-    str.includes('not available in your location') ||
-    str.includes('region-restricted') ||
-    str.includes('blocked in your country') ||
-    str.includes('georestricted')
+    checkStr.includes('available in your country') ||
+    checkStr.includes('not available in your location') ||
+    checkStr.includes('region-restricted') ||
+    checkStr.includes('blocked in your country') ||
+    checkStr.includes('georestricted')
   ) {
     return {
       restricted: true,
@@ -272,11 +365,11 @@ function classifyRestriction(rawText, url = '') {
 
   // 5. Copyright restrictions (Owner blocked or licensing claim)
   if (
-    str.includes('copyright grounds') ||
-    str.includes('copyright claim') ||
-    str.includes('copyright restriction') ||
-    str.includes('blocked it on copyright') ||
-    str.includes('copyright')
+    checkStr.includes('copyright grounds') ||
+    checkStr.includes('copyright claim') ||
+    checkStr.includes('copyright restriction') ||
+    checkStr.includes('blocked it on copyright') ||
+    checkStr.includes('copyright')
   ) {
     return {
       restricted: true,
@@ -289,13 +382,13 @@ function classifyRestriction(rawText, url = '') {
 
   // 6. Deleted / Removed / Community Guidelines
   if (
-    str.includes('removed by the uploader') ||
-    str.includes('terms of service') ||
-    str.includes('community guidelines') ||
-    str.includes('video unavailable') ||
-    str.includes('post unavailable') ||
-    str.includes('no longer available') ||
-    str.includes('video has been removed')
+    checkStr.includes('removed by the uploader') ||
+    checkStr.includes('terms of service') ||
+    checkStr.includes('community guidelines') ||
+    checkStr.includes('video unavailable') ||
+    checkStr.includes('post unavailable') ||
+    checkStr.includes('no longer available') ||
+    checkStr.includes('video has been removed')
   ) {
     return {
       restricted: true,
@@ -306,36 +399,30 @@ function classifyRestriction(rawText, url = '') {
     };
   }
 
-  // 7. Bot detection / Automated access blocked / Cookies required
-  if (str.includes('failed to extract any player response')) {
-    return {
-      restricted: true,
-      type: 'bot_detection',
-      title: 'Restricted Content',
-      subtitle: 'Access Blocked',
-      message: `${platform} blocked this cloud server request. Add YouTube cookies on the server or try another platform.`,
-    };
-  }
-
+  // 7. Bot detection / Automated access blocked / Cookies expired or required
   if (
-    str.includes('not a bot') ||
-    str.includes('bot detection') ||
-    str.includes('automated access') ||
-    str.includes('too many requests') ||
-    str.includes('use --cookies') ||
-    str.includes('http error 429')
+    playerResponseFailed ||
+    fullStr.includes('cookies are no longer valid') ||
+    fullStr.includes('rotated in the browser') ||
+    checkStr.includes('not a bot') ||
+    checkStr.includes('bot detection') ||
+    checkStr.includes('automated access') ||
+    checkStr.includes('too many requests') ||
+    checkStr.includes('use --cookies') ||
+    checkStr.includes('http error 429')
   ) {
+    const blocked = buildYouTubeBlockedMessage(platform, fullStr, cookieInfo);
     return {
       restricted: true,
       type: 'bot_detection',
       title: 'Restricted Content',
-      subtitle: 'Access Blocked',
-      message: `${platform} blocked automated access or requires an account login to view this post. Try another link.`,
+      subtitle: blocked.subtitle,
+      message: blocked.message,
     };
   }
 
   // 8. DRM-protected content
-  if (str.includes('drm protected') || str.includes('protected by drm') || str.includes('drm')) {
+  if (primaryStr.includes('drm protected') || primaryStr.includes('protected by drm') || primaryStr.includes('drm')) {
     return {
       restricted: true,
       type: 'drm',
@@ -346,7 +433,7 @@ function classifyRestriction(rawText, url = '') {
   }
 
   // 9. Restricted Mode (Platform Restricted Mode filter)
-  if (str.includes('restricted mode')) {
+  if (primaryStr.includes('restricted mode')) {
     return {
       restricted: true,
       type: 'restricted_mode',
@@ -357,7 +444,12 @@ function classifyRestriction(rawText, url = '') {
   }
 
   // 10. General sign in required / Restricted policy
-  if (str.includes('sign in') || str.includes('login required') || str.includes('log in') || str.includes('restricted')) {
+  if (
+    primaryStr.includes('sign in') ||
+    primaryStr.includes('login required') ||
+    primaryStr.includes('log in') ||
+    primaryStr.includes('restricted')
+  ) {
     return {
       restricted: true,
       type: 'sign_in_required',
@@ -370,8 +462,8 @@ function classifyRestriction(rawText, url = '') {
   return null;
 }
 
-function friendlyError(stderr, url = '') {
-  const restriction = classifyRestriction(stderr, url);
+function friendlyError(stderr, url = '', cookieInfo = null) {
+  const restriction = classifyRestriction(stderr, url, cookieInfo);
   if (restriction) {
     return restriction.message;
   }
@@ -396,7 +488,7 @@ function friendlyError(stderr, url = '') {
   }
 
   if (lower.includes('failed to extract any player response')) {
-    return `${platform} blocked this cloud server request. Add YouTube cookies on the server or try another platform.`;
+    return buildYouTubeBlockedMessage(platform, lower, cookieInfo).message;
   }
 
   if (lower.includes('unable to extract') || lower.includes('unable to download webpage')) {
@@ -526,9 +618,6 @@ async function fetchOpenGraphMeta(targetUrl) {
   return null;
 }
 
-let cachedWritableCookiePath = null;
-let cachedIgCookiePath = null;
-
 function isValidInstagramCdnUrl(value) {
   if (typeof value !== 'string' || !/^https:\/\//i.test(value)) return false;
   try {
@@ -544,75 +633,191 @@ function isValidInstagramCdnUrl(value) {
   }
 }
 
-function resolveCookieFile({ inlineEnv, fileCandidates, targetName, cachedPath }) {
-  if (cachedPath && fsSync.existsSync(cachedPath)) {
-    return { path: cachedPath, args: ['--cookies', cachedPath] };
-  }
-  const writableTarget = path.join(TMP_DIR, targetName);
-  if (inlineEnv && inlineEnv.trim()) {
-    const normalizedCookies = inlineEnv
-      .replace(/\\r\\n/g, '\n')
-      .replace(/\\n/g, '\n')
-      .replace(/\r\n/g, '\n')
-      .trim();
-    fsSync.mkdirSync(TMP_DIR, { recursive: true });
-    fsSync.writeFileSync(writableTarget, normalizedCookies + '\n', { mode: 0o600 });
-    return { path: writableTarget, args: ['--cookies', writableTarget] };
-  }
-  for (const src of fileCandidates.filter(Boolean)) {
-    if (fsSync.existsSync(src)) {
-      fsSync.mkdirSync(TMP_DIR, { recursive: true });
-      fsSync.copyFileSync(src, writableTarget);
-      return { path: writableTarget, args: ['--cookies', writableTarget] };
-    }
-  }
-  return { path: cachedPath, args: [] };
+function normalizeCookieText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  return rawText
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
 }
 
-function getYtDlpCookieArgs(url = '') {
+function parseNetscapeCookieSummary(normalizedText, domainNeedle = 'youtube.com') {
+  if (!normalizedText) {
+    return { configured: false, malformed: false, cookieCount: 0, domainCookieCount: 0, hasAuthCookies: false };
+  }
+  let nonCommentLines = 0;
+  let cookieCount = 0;
+  let domainCookieCount = 0;
+  const names = new Set();
+
+  for (const rawLine of normalizedText.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#') && !line.startsWith('#HttpOnly_')) continue;
+    nonCommentLines++;
+    const cols = line.split('\t');
+    if (cols.length < 7) continue;
+    cookieCount++;
+    const rawDomain = cols[0].replace(/^#HttpOnly_/i, '').toLowerCase();
+    const name = cols[5]?.trim();
+    if (rawDomain.includes(domainNeedle)) {
+      domainCookieCount++;
+      if (name) names.add(name);
+    }
+  }
+
+  const hasAuthCookies =
+    domainNeedle === 'youtube.com'
+      ? names.has('LOGIN_INFO') &&
+        (names.has('SAPISID') || names.has('__Secure-1PAPISID') || names.has('__Secure-3PAPISID'))
+      : domainCookieCount > 0;
+
+  return {
+    configured: cookieCount > 0,
+    malformed: nonCommentLines > 0 && cookieCount === 0,
+    cookieCount,
+    domainCookieCount,
+    hasAuthCookies,
+  };
+}
+
+function classifyCookieSourceType(filePath) {
+  if (!filePath) return 'env';
+  if (filePath.startsWith('/etc/secrets/')) return 'secret_file';
+  return 'local_file';
+}
+
+function readCookieConfig({ inlineEnv, fileCandidates, domainNeedle }) {
+  const empty = {
+    configured: false,
+    malformed: false,
+    cookieCount: 0,
+    domainCookieCount: 0,
+    hasAuthCookies: false,
+    sourceType: null,
+    text: '',
+  };
+
+  const normalizedInline = normalizeCookieText(inlineEnv);
+  if (normalizedInline) {
+    return {
+      ...parseNetscapeCookieSummary(normalizedInline, domainNeedle),
+      sourceType: 'env',
+      text: normalizedInline,
+    };
+  }
+
+  for (const src of fileCandidates.filter(Boolean)) {
+    if (!fsSync.existsSync(src)) continue;
+    const raw = fsSync.readFileSync(src, 'utf8');
+    const normalizedFile = normalizeCookieText(raw);
+    if (!normalizedFile) continue;
+    return {
+      ...parseNetscapeCookieSummary(normalizedFile, domainNeedle),
+      sourceType: classifyCookieSourceType(src),
+      text: normalizedFile,
+    };
+  }
+
+  return empty;
+}
+
+function getCookieSourceConfig(url = '') {
   const lower = String(url || '').toLowerCase();
   try {
     if (lower.includes('instagram.com') || lower.includes('instagr.am')) {
-      const res = resolveCookieFile({
+      return readCookieConfig({
         inlineEnv: process.env.INSTAGRAM_COOKIES || process.env.IG_COOKIES,
         fileCandidates: [
           process.env.INSTAGRAM_COOKIES_FILE,
           process.env.IG_COOKIES_FILE,
           '/etc/secrets/instagram_cookies.txt',
+          path.join(__dirname, 'instagram_cookies.txt'),
+          path.join(__dirname, 'secrets', 'instagram_cookies.txt'),
         ],
-        targetName: '.ytdlp_ig_cookies.txt',
-        cachedPath: cachedIgCookiePath,
+        domainNeedle: 'instagram.com',
       });
-      cachedIgCookiePath = res.path;
-      return res.args;
     }
-    if (!lower.includes('youtube.com') && !lower.includes('youtu.be')) return [];
-    const res = resolveCookieFile({
+    if (!isYouTubeUrl(lower)) {
+      return {
+        configured: false,
+        malformed: false,
+        cookieCount: 0,
+        domainCookieCount: 0,
+        hasAuthCookies: false,
+        sourceType: null,
+        text: '',
+      };
+    }
+    return readCookieConfig({
       inlineEnv: process.env.YTDLP_COOKIES,
       fileCandidates: [
         process.env.YTDLP_COOKIES_FILE,
         '/etc/secrets/cookies.txt',
         '/etc/secrets/youtube_cookies.txt',
+        path.join(__dirname, 'cookies.txt'),
+        path.join(__dirname, 'youtube_cookies.txt'),
+        path.join(__dirname, 'secrets', 'cookies.txt'),
       ],
-      targetName: '.ytdlp_cookies.txt',
-      cachedPath: cachedWritableCookiePath,
+      domainNeedle: 'youtube.com',
     });
-    cachedWritableCookiePath = res.path;
-    return res.args;
   } catch (err) {
-    console.warn('Could not prepare cookies file:', err.message);
+    console.warn('Could not read cookies configuration:', err.message);
+    return {
+      configured: false,
+      malformed: false,
+      cookieCount: 0,
+      domainCookieCount: 0,
+      hasAuthCookies: false,
+      sourceType: null,
+      text: '',
+    };
   }
-  return [];
 }
 
-function buildArgs(dir, format, url, quality = '') {
+function prepareYtDlpCookies(url = '', targetDir = TMP_DIR) {
+  const info = getCookieSourceConfig(url);
+  const noop = { ...info, cookiePath: null, args: [], cleanup: () => {} };
+  if (!info.configured || !info.text) return noop;
+  try {
+    const dir = targetDir || TMP_DIR;
+    fsSync.mkdirSync(dir, { recursive: true });
+    // Create an isolated copy per invocation because yt-dlp overwrites --cookies on exit.
+    const cookiePath = path.join(dir, `.ytdlp-cookies-${randomUUID()}.txt`);
+    fsSync.writeFileSync(cookiePath, info.text + '\n', { mode: 0o600 });
+    return {
+      ...info,
+      cookiePath,
+      args: ['--cookies', cookiePath],
+      cleanup: () => {
+        try {
+          fsSync.rmSync(cookiePath, { force: true });
+        } catch {}
+      },
+    };
+  } catch (err) {
+    console.warn('Could not prepare isolated cookies file:', err.message);
+    return noop;
+  }
+}
+
+function getYtDlpCookieArgs(url = '') {
+  return prepareYtDlpCookies(url).args;
+}
+
+const GENERIC_YTDLP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function buildArgs(dir, format, url, quality = '', cookieArgs = null) {
+  const resolvedCookieArgs = Array.isArray(cookieArgs) ? cookieArgs : getYtDlpCookieArgs(url);
+  const uaArgs = isYouTubeUrl(url) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
   const common = [
     '--no-playlist',
-    '--no-warnings',
     '--no-simulate',
     '--no-cache-dir',
-    ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
-    ...getYtDlpCookieArgs(url),
+    ...getYtDlpJsRuntimeArgs(),
+    ...resolvedCookieArgs,
     '--newline',
     '--socket-timeout', '15',
     '--max-filesize', '1500M',
@@ -620,7 +825,7 @@ function buildArgs(dir, format, url, quality = '') {
     '--buffer-size', '16K',
     '--retries', '5',
     '--fragment-retries', '5',
-    '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    ...uaArgs,
     '--print', '%(title)s',
     '-o', path.join(dir, 'media.%(ext)s'),
   ];
@@ -650,7 +855,10 @@ function buildArgs(dir, format, url, quality = '') {
   if (format === 'jpg' || format === 'png' || format === 'image') {
     return [
       '--no-playlist',
-      '--no-warnings',
+      '--no-cache-dir',
+      ...getYtDlpJsRuntimeArgs(),
+      ...resolvedCookieArgs,
+      ...uaArgs,
       '--skip-download',
       '--write-thumbnail',
       '--convert-thumbnails', 'jpg',
@@ -1825,7 +2033,7 @@ async function executeConversion(job) {
       }
     }
 
-    const args = buildArgs(dir, format, targetDownloadUrl, quality);
+    const initialCookieInfo = getCookieSourceConfig(targetDownloadUrl);
     const isSocialMedia =
       url.includes('facebook.com') ||
       url.includes('instagram.com') ||
@@ -1845,11 +2053,19 @@ async function executeConversion(job) {
       new Promise((resolve, reject) => {
         if (job.cancelled) return reject(new Error('Download cancelled.'));
 
-        const child = spawn(YTDLP, args, {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-          env: process.env,
-        });
+        const cookieCtx = prepareYtDlpCookies(targetDownloadUrl, dir);
+        const args = buildArgs(dir, format, targetDownloadUrl, quality, cookieCtx.args);
+        let child;
+        try {
+          child = spawnYtDlp(args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+            env: process.env,
+          });
+        } catch (spawnErr) {
+          cookieCtx.cleanup();
+          return reject(spawnErr);
+        }
         job.activeChild = child;
 
         let streamIndex = 0;
@@ -1954,6 +2170,7 @@ async function executeConversion(job) {
         child.on('error', (err) => {
           clearTimeout(hardTimer);
           clearInterval(stallInterval);
+          cookieCtx.cleanup();
           job.activeChild = null;
           reject(err);
         });
@@ -1963,6 +2180,7 @@ async function executeConversion(job) {
           clearInterval(stallInterval);
           if (lineBufOut.trim()) processLine(lineBufOut, false);
           if (lineBufErr.trim()) processLine(lineBufErr, true);
+          cookieCtx.cleanup();
           job.activeChild = null;
           resolve(code);
         });
@@ -2000,7 +2218,10 @@ async function executeConversion(job) {
           job.error = 'Download timed out or stalled due to slow connection. Please try again.';
         }
       } else {
-        const restriction = classifyRestriction(stderrTail, url);
+        if (stderrTail.trim()) {
+          console.warn(`[yt-dlp] conversion failed (code=${exitCode}) for ${url}:`, stderrTail.trim().slice(-600));
+        }
+        const restriction = classifyRestriction(stderrTail, url, initialCookieInfo);
         if (restriction) {
           job.restricted = true;
           job.restriction = restriction;
@@ -2008,7 +2229,7 @@ async function executeConversion(job) {
           job.restrictionTitle = restriction.title;
           job.error = restriction.message;
         } else {
-          job.error = friendlyError(stderrTail, url);
+          job.error = friendlyError(stderrTail, url, initialCookieInfo);
         }
       }
       await scheduleFailedJobCleanup(id, cacheKey);
@@ -2088,7 +2309,19 @@ app.use(express.json({ limit: '10kb' }));
 // Health Check
 app.get('/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.json({ ok: true, ytdlp: YTDLP, uptime: Math.round(process.uptime()), time: Date.now() });
+  const ytCookies = getCookieSourceConfig('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  res.json({
+    ok: true,
+    ytdlp: YTDLP,
+    uptime: Math.round(process.uptime()),
+    time: Date.now(),
+    youtubeCookies: {
+      configured: ytCookies.configured,
+      hasAuthCookies: ytCookies.hasAuthCookies,
+      malformed: ytCookies.malformed,
+      sourceType: ytCookies.sourceType,
+    },
+  });
 });
 
 // Image Proxy for Web/CORP-restricted CDN previews (Instagram / Facebook)
@@ -2391,15 +2624,17 @@ app.post('/api/info', async (req, res) => {
   }
 
   // Fallback path 6: fast yt-dlp metadata query (YouTube & general video platforms)
+  let infoCookieCtx = null;
   try {
-    const child = spawn(YTDLP, [
+    infoCookieCtx = prepareYtDlpCookies(clean, TMP_DIR);
+    const uaArgs = isYouTubeUrl(clean) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
+    const child = spawnYtDlp([
       '--no-playlist',
-      '--no-warnings',
       '--no-cache-dir',
-      ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
-      ...getYtDlpCookieArgs(clean),
+      ...getYtDlpJsRuntimeArgs(),
+      ...infoCookieCtx.args,
       '--skip-download',
-      '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      ...uaArgs,
       '--print', '%(title)s',
       '--print', '%(uploader)s',
       '--print', '%(thumbnail)s',
@@ -2409,11 +2644,28 @@ app.post('/api/info', async (req, res) => {
 
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    let settled = false;
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+    }, 15000);
     child.stdout.on('data', (d) => (stdout += d.toString()));
     child.stderr.on('data', (d) => (stderr += d.toString()));
-    child.on('close', (code) => {
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      infoCookieCtx?.cleanup();
+      console.warn('[yt-dlp] /api/info spawn error:', err.message);
+      if (igLoginRestriction) {
+        return res.json({ ok: false, restricted: true, restriction: igLoginRestriction });
+      }
+      return res.json({ ok: false, error: friendlyError(stderr, clean, infoCookieCtx) });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      infoCookieCtx?.cleanup();
       if (code === 0) {
         const lines = stdout.split('\n').map((l) => l.trim()).filter(Boolean);
         return res.json({
@@ -2424,9 +2676,13 @@ app.post('/api/info', async (req, res) => {
         });
       }
 
+      if (stderr.trim()) {
+        console.warn(`[yt-dlp] /api/info failed (code=${code}) for ${clean}:`, stderr.trim().slice(-600));
+      }
+
       // Check if yt-dlp stderr points to any restriction
       const restriction =
-        classifyRestriction(stderr, clean) ||
+        classifyRestriction(stderr, clean, infoCookieCtx) ||
         (youtubeOembedStatus === 401
           ? classifyRestriction('sign in age-restricted', clean)
           : youtubeOembedStatus === 404
@@ -2451,10 +2707,12 @@ app.post('/api/info', async (req, res) => {
         });
       }
 
-      res.json({ ok: false, error: friendlyError(stderr, clean) });
+      res.json({ ok: false, error: friendlyError(stderr, clean, infoCookieCtx) });
     });
     return;
-  } catch {}
+  } catch {
+    infoCookieCtx?.cleanup();
+  }
 
   if (igLoginRestriction) {
     return res.json({
@@ -2703,25 +2961,41 @@ app.post('/api/filesize', async (req, res) => {
     return res.json({ ok: false });
   }
 
+  let sizeCookieCtx = null;
   try {
+    sizeCookieCtx = prepareYtDlpCookies(clean, TMP_DIR);
     const info = await new Promise((resolve) => {
-      const child = spawn(YTDLP, [
+      const child = spawnYtDlp([
         '--no-playlist',
         '--no-warnings',
         '--no-cache-dir',
-        ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
-        ...getYtDlpCookieArgs(clean),
+        ...getYtDlpJsRuntimeArgs(),
+        ...sizeCookieCtx.args,
         '-J',
+        '--',
         clean,
       ], { windowsHide: true, env: process.env });
       let stdout = '';
+      let settled = false;
       const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve(null);
+        try { child.kill('SIGKILL'); } catch {}
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
       }, 6000);
       child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.on('error', () => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      });
       child.on('close', (code) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         if (code === 0 && stdout.trim()) {
           try {
             return resolve(JSON.parse(stdout));
@@ -2758,7 +3032,9 @@ app.post('/api/filesize', async (req, res) => {
       pruneMapCache(fileSizeCache, 30);
       return res.json(data);
     }
-  } catch {}
+  } catch {} finally {
+    sizeCookieCtx?.cleanup();
+  }
 
   return res.json({ ok: false });
 });
@@ -2964,23 +3240,42 @@ app.post('/api/audio-stream', async (req, res) => {
   }
 
   // 3. Fast yt-dlp -g resolution (~1.5 - 2.5s, no download or transcode)
+  let streamCookieCtx = null;
   try {
-    const child = spawn(YTDLP, [
+    streamCookieCtx = prepareYtDlpCookies(cleanUrl, TMP_DIR);
+    const uaArgs = isYouTubeUrl(cleanUrl) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
+    const child = spawnYtDlp([
       '--no-playlist',
-      '--no-warnings',
       '--no-cache-dir',
-      ...(IS_LOW_MEMORY ? ['--js-runtimes', 'node'] : []),
-      ...getYtDlpCookieArgs(cleanUrl),
+      ...getYtDlpJsRuntimeArgs(),
+      ...streamCookieCtx.args,
+      ...uaArgs,
       '-f', 'bestaudio[ext=m4a]/bestaudio/best',
       '-g',
+      '--',
       cleanUrl,
     ], { windowsHide: true, env: process.env });
 
     let stdout = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+    }, 15000);
     child.stdout.on('data', (d) => (stdout += d.toString()));
-    child.on('close', (code) => {
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('error', () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      streamCookieCtx?.cleanup();
+      return res.status(500).json({ ok: false, error: 'Stream lookup failed.' });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      streamCookieCtx?.cleanup();
       const streamUrl = stdout
         .split('\n')
         .map((l) => l.trim())
@@ -2992,9 +3287,14 @@ app.post('/api/audio-stream', async (req, res) => {
         });
         return res.json({ ok: true, streamUrl });
       }
-      return res.status(404).json({ ok: false, error: 'Could not resolve audio stream.' });
+      if (stderr.trim()) {
+        console.warn(`[yt-dlp] /api/audio-stream failed (code=${code}) for ${cleanUrl}:`, stderr.trim().slice(-600));
+      }
+      const message = stderr.trim() ? friendlyError(stderr, cleanUrl, streamCookieCtx) : 'Could not resolve audio stream.';
+      return res.status(404).json({ ok: false, error: message });
     });
   } catch {
+    streamCookieCtx?.cleanup();
     return res.status(500).json({ ok: false, error: 'Stream lookup failed.' });
   }
 });
@@ -3070,7 +3370,18 @@ app.post('/api/prepare', async (req, res) => {
   return res.status(422).json({ error: job.error || 'Conversion failed.' });
 });
 
-export { app, hasFaststartMoov, validateMp4File, buildArgs, restoreConversions };
+export {
+  app,
+  hasFaststartMoov,
+  validateMp4File,
+  buildArgs,
+  restoreConversions,
+  classifyRestriction,
+  friendlyError,
+  getCookieSourceConfig,
+  prepareYtDlpCookies,
+  getYtDlpJsRuntimeArgs,
+};
 
 // ─── Clean Startup ───────────────────────────────────────────────────────────
 if (!process.env.TONEDROP_NO_LISTEN) {
@@ -3093,10 +3404,18 @@ if (!process.env.TONEDROP_NO_LISTEN) {
 }
 
 function runYtDlpVersion() {
-  const child = spawn(YTDLP, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const child = spawnYtDlp(['--version'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   let out = '';
   child.stdout?.on('data', (d) => (out += d));
   child.on('close', () => {
-    console.log(`yt-dlp ${out.trim()} (using ${YTDLP}) | ${CONCURRENT_FRAGMENTS} concurrent streams | ytmp3 async engine`);
+    const ytCookies = getCookieSourceConfig('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    const cookieLabel = ytCookies.malformed
+      ? `malformed (${ytCookies.sourceType})`
+      : ytCookies.configured
+      ? `configured (${ytCookies.sourceType}, auth=${ytCookies.hasAuthCookies}, count=${ytCookies.cookieCount})`
+      : 'none';
+    console.log(
+      `yt-dlp ${out.trim()} (using ${YTDLP}) | ${CONCURRENT_FRAGMENTS} concurrent streams | YouTube cookies: ${cookieLabel} | ytmp3 async engine`
+    );
   });
 }
