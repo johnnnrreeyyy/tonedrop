@@ -81,9 +81,14 @@ function getYouTubeStrategies(hasCookies) {
     return [
       { name: 'default', useCookies: false, extraArgs: [] },
       {
-        name: 'ipv4_clients',
+        name: 'ipv4_web_tv',
         useCookies: false,
-        extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,mweb,android,ios,visionos'],
+        extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,mweb,web'],
+      },
+      {
+        name: 'ipv4_mobile',
+        useCookies: false,
+        extraArgs: ['-4', '--extractor-args', 'youtube:player_client=android,ios,visionos'],
       },
     ];
   }
@@ -95,9 +100,14 @@ function getYouTubeStrategies(hasCookies) {
       extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,web_embedded,mweb,web'],
     },
     {
-      name: 'nocookies_clients',
+      name: 'nocookies_web_tv',
       useCookies: false,
-      extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=android,ios,tv,mweb,visionos'],
+      extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,mweb,web'],
+    },
+    {
+      name: 'nocookies_mobile',
+      useCookies: false,
+      extraArgs: ['-4', '--extractor-args', 'youtube:player_client=android,ios,visionos'],
     },
   ];
 }

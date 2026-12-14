@@ -16,9 +16,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY requirements.txt ./
-ARG YTDLP_REFRESH=2026-12-14-nightly
+ARG YTDLP_REFRESH=2026-12-14-curlcffi
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -U --pre "yt-dlp[default]" -r requirements.txt
+    pip install --no-cache-dir -U --pre "yt-dlp[default,curl-cffi]" -r requirements.txt
 
 COPY index.js job-store.js ./
 COPY extractors ./extractors
