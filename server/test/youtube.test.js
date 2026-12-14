@@ -78,6 +78,17 @@ if (mode === 'bot_blocked') {
   console.error('ERROR: [youtube] dQw4w9WgXcQ: Failed to extract any player response');
   process.exit(1);
 }
+if (mode === 'fallback_nocookies') {
+  if (cookiesArg) {
+    console.error('WARNING: [youtube] IVrfok-vaBI: Unable to download API page: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)');
+    console.error('ERROR: [youtube] IVrfok-vaBI: Failed to extract any player response');
+    process.exit(1);
+  }
+  if (args.includes('-g')) {
+    console.log('https://rr1---sn-test.googlevideo.com/videoplayback?mime=audio/mp4');
+    process.exit(0);
+  }
+}
 
 const outIdx = args.indexOf('-o');
 if (outIdx !== -1) {
@@ -202,6 +213,29 @@ process.exit(0);
   assert.equal(rotatedRun.status, 'failed');
   assert.equal(rotatedRun.restricted, true);
   assert.match(rotatedRun.error, /rejected or rotated the server cookies/i);
+
+  // 5b. When cookie-authenticated API calls return HTTP 403, fallback tries IPv4 + unauthenticated clients and succeeds
+  process.env.MOCK_YTDLP_MODE = 'fallback_nocookies';
+  const beforeFallbackCount = (await import('node:fs')).readFileSync(invocationLog, 'utf8').trim().split('\n').length;
+  const fallbackRun = await startJob('Fallback005');
+  assert.equal(fallbackRun.status, 'completed');
+  const allEntries = (await import('node:fs')).readFileSync(invocationLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const fallbackEntries = allEntries.slice(beforeFallbackCount);
+  assert.equal(fallbackEntries.length, 3);
+  assert.equal(Boolean(fallbackEntries[0].cookieContent), true);
+  assert.equal(fallbackEntries[1].args.includes('-4'), true);
+  assert.equal(fallbackEntries[2].cookieContent, null);
+  assert.equal(fallbackEntries[2].args.includes('-4'), true);
+
+  // /api/audio-stream also uses the YouTube fallback chain
+  const streamRes = await originalFetch(`${baseUrl}/api/audio-stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=StreamFb006' }),
+  });
+  const streamBody = await streamRes.json();
+  assert.equal(streamBody.ok, true);
+  assert.match(streamBody.streamUrl, /googlevideo\.com/);
 
   // 6. /api/info with failing oEmbed also uses cookie-aware restriction diagnostics
   globalThis.fetch = async (input, init) => {

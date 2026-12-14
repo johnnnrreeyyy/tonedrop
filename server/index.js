@@ -53,6 +53,7 @@ function resolveYtDlp() {
 }
 
 const YTDLP = resolveYtDlp();
+const ytdlpCapabilities = { version: null, chromeImpersonate: false };
 
 function spawnYtDlp(args, options) {
   if (/\.(?:m|c)?js$/i.test(YTDLP)) {
@@ -64,6 +65,41 @@ function spawnYtDlp(args, options) {
 const NODE_MAJOR_VERSION = Number(String(process.versions.node || '0').split('.')[0]) || 0;
 function getYtDlpJsRuntimeArgs() {
   return NODE_MAJOR_VERSION >= 22 ? ['--js-runtimes', `node:${process.execPath}`] : [];
+}
+
+function getYtDlpProxyArgs() {
+  const proxy = String(process.env.YTDLP_PROXY || '').trim();
+  return proxy ? ['--proxy', proxy] : [];
+}
+
+function getYouTubeStrategies(hasCookies) {
+  const imp =
+    ytdlpCapabilities.chromeImpersonate || process.env.YTDLP_IMPERSONATE === '1'
+      ? ['--impersonate', 'chrome']
+      : [];
+  if (!hasCookies) {
+    return [
+      { name: 'default', useCookies: false, extraArgs: [] },
+      {
+        name: 'ipv4_clients',
+        useCookies: false,
+        extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,mweb,android,ios,visionos'],
+      },
+    ];
+  }
+  return [
+    { name: 'cookies_default', useCookies: true, extraArgs: [] },
+    {
+      name: 'cookies_ipv4_clients',
+      useCookies: true,
+      extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=tv,web_embedded,mweb,web'],
+    },
+    {
+      name: 'nocookies_clients',
+      useCookies: false,
+      extraArgs: ['-4', ...imp, '--extractor-args', 'youtube:player_client=android,ios,tv,mweb,visionos'],
+    },
+  ];
 }
 
 function isYouTubeUrl(url = '') {
@@ -809,7 +845,84 @@ function getYtDlpCookieArgs(url = '') {
 const GENERIC_YTDLP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-function buildArgs(dir, format, url, quality = '', cookieArgs = null) {
+function runYtDlpQueryOnce(url, extraFlags, { useCookies = true, extraArgs = [], timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    const cookieCtx = useCookies ? prepareYtDlpCookies(url, TMP_DIR) : { args: [], cleanup: () => {} };
+    const uaArgs = isYouTubeUrl(url) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
+    let child;
+    try {
+      child = spawnYtDlp(
+        [
+          '--no-playlist',
+          '--no-cache-dir',
+          ...getYtDlpJsRuntimeArgs(),
+          ...getYtDlpProxyArgs(),
+          ...cookieCtx.args,
+          ...extraArgs,
+          ...uaArgs,
+          ...extraFlags,
+          '--',
+          url,
+        ],
+        { windowsHide: true, env: process.env }
+      );
+    } catch (err) {
+      cookieCtx.cleanup();
+      return resolve({ code: -1, stdout: '', stderr: '', error: err });
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+    }, timeoutMs);
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cookieCtx.cleanup();
+      resolve({ code: -1, stdout, stderr, error: err });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cookieCtx.cleanup();
+      resolve({ code: code ?? -1, stdout, stderr, error: null });
+    });
+  });
+}
+
+async function runYtDlpQueryWithFallback(url, extraFlags, { isYouTube = isYouTubeUrl(url), cookieInfo = null, timeoutMs = 15000 } = {}) {
+  const info = cookieInfo || getCookieSourceConfig(url);
+  const strategies = isYouTube
+    ? getYouTubeStrategies(info.configured)
+    : [{ name: 'default', useCookies: true, extraArgs: [] }];
+
+  let firstFailure = null;
+  for (let i = 0; i < strategies.length; i++) {
+    const strategy = strategies[i];
+    const res = await runYtDlpQueryOnce(url, extraFlags, {
+      useCookies: strategy.useCookies,
+      extraArgs: strategy.extraArgs || [],
+      timeoutMs,
+    });
+    if (res.code === 0) return res;
+    if (!firstFailure) firstFailure = res;
+
+    const shouldFallback =
+      isYouTube &&
+      i + 1 < strategies.length &&
+      /403|forbidden|failed to extract any player response|not a bot|unable to extract|cookies are no longer valid/i.test(res.stderr || '');
+    if (!shouldFallback) return firstFailure;
+  }
+  return firstFailure || { code: -1, stdout: '', stderr: '', error: null };
+}
+
+function buildArgs(dir, format, url, quality = '', cookieArgs = null, extraArgs = []) {
   const resolvedCookieArgs = Array.isArray(cookieArgs) ? cookieArgs : getYtDlpCookieArgs(url);
   const uaArgs = isYouTubeUrl(url) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
   const common = [
@@ -817,7 +930,9 @@ function buildArgs(dir, format, url, quality = '', cookieArgs = null) {
     '--no-simulate',
     '--no-cache-dir',
     ...getYtDlpJsRuntimeArgs(),
+    ...getYtDlpProxyArgs(),
     ...resolvedCookieArgs,
+    ...extraArgs,
     '--newline',
     '--socket-timeout', '15',
     '--max-filesize', '1500M',
@@ -857,7 +972,9 @@ function buildArgs(dir, format, url, quality = '', cookieArgs = null) {
       '--no-playlist',
       '--no-cache-dir',
       ...getYtDlpJsRuntimeArgs(),
+      ...getYtDlpProxyArgs(),
       ...resolvedCookieArgs,
+      ...extraArgs,
       ...uaArgs,
       '--skip-download',
       '--write-thumbnail',
@@ -2049,12 +2166,19 @@ async function executeConversion(job) {
     let stalled = false;
     let sawAudioStream = false;
 
-    const runYtDlpAttempt = () =>
+    const isYouTube = isYouTubeUrl(targetDownloadUrl);
+    const strategies = isYouTube
+      ? getYouTubeStrategies(initialCookieInfo.configured)
+      : [{ name: 'default', useCookies: true, extraArgs: [] }];
+
+    const runYtDlpAttempt = (strategy) =>
       new Promise((resolve, reject) => {
         if (job.cancelled) return reject(new Error('Download cancelled.'));
 
-        const cookieCtx = prepareYtDlpCookies(targetDownloadUrl, dir);
-        const args = buildArgs(dir, format, targetDownloadUrl, quality, cookieCtx.args);
+        const cookieCtx = strategy.useCookies
+          ? prepareYtDlpCookies(targetDownloadUrl, dir)
+          : { args: [], cleanup: () => {} };
+        const args = buildArgs(dir, format, targetDownloadUrl, quality, cookieCtx.args, strategy.extraArgs || []);
         let child;
         try {
           child = spawnYtDlp(args, {
@@ -2186,17 +2310,41 @@ async function executeConversion(job) {
         });
       });
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    let firstStderrTail = '';
+    let retriedTransient = false;
+    for (let strategyIndex = 0; strategyIndex < strategies.length; strategyIndex++) {
+      const strategy = strategies[strategyIndex];
       timedOut = false;
       stalled = false;
-      exitCode = await runYtDlpAttempt();
+      exitCode = await runYtDlpAttempt(strategy);
       if (job.cancelled || exitCode === 0) break;
-      const canRetry = attempt === 1 && (stalled || /timed out|connection|reset|429|503|fragment/i.test(stderrTail));
-      if (!canRetry) break;
+
+      if (!firstStderrTail && stderrTail.trim()) {
+        firstStderrTail = stderrTail;
+      }
+
+      if (!retriedTransient && (stalled || /timed out|connection|reset|429|503|fragment/i.test(stderrTail))) {
+        retriedTransient = true;
+        strategyIndex--;
+      } else if (
+        isYouTube &&
+        strategyIndex + 1 < strategies.length &&
+        /403|forbidden|failed to extract any player response|not a bot|unable to extract|cookies are no longer valid/i.test(stderrTail)
+      ) {
+        console.warn(
+          `[yt-dlp] strategy "${strategy.name}" failed for ${url}, trying fallback "${strategies[strategyIndex + 1].name}":`,
+          stderrTail.trim().slice(-400)
+        );
+      } else {
+        break;
+      }
+
       job.stage = 'initializing';
       job.progress = 2;
       job.speed = null;
       job.eta = null;
+      extractedTitle = '';
+      sawAudioStream = false;
       stderrTail = '';
     }
 
@@ -2218,10 +2366,11 @@ async function executeConversion(job) {
           job.error = 'Download timed out or stalled due to slow connection. Please try again.';
         }
       } else {
+        const diagnosticStderr = firstStderrTail || stderrTail;
         if (stderrTail.trim()) {
           console.warn(`[yt-dlp] conversion failed (code=${exitCode}) for ${url}:`, stderrTail.trim().slice(-600));
         }
-        const restriction = classifyRestriction(stderrTail, url, initialCookieInfo);
+        const restriction = classifyRestriction(diagnosticStderr, url, initialCookieInfo);
         if (restriction) {
           job.restricted = true;
           job.restriction = restriction;
@@ -2229,7 +2378,7 @@ async function executeConversion(job) {
           job.restrictionTitle = restriction.title;
           job.error = restriction.message;
         } else {
-          job.error = friendlyError(stderrTail, url, initialCookieInfo);
+          job.error = friendlyError(diagnosticStderr, url, initialCookieInfo);
         }
       }
       await scheduleFailedJobCleanup(id, cacheKey);
@@ -2313,6 +2462,9 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     ytdlp: YTDLP,
+    ytdlpVersion: ytdlpCapabilities.version,
+    chromeImpersonate: ytdlpCapabilities.chromeImpersonate,
+    proxyConfigured: Boolean(process.env.YTDLP_PROXY),
     uptime: Math.round(process.uptime()),
     time: Date.now(),
     youtubeCookies: {
@@ -2624,95 +2776,59 @@ app.post('/api/info', async (req, res) => {
   }
 
   // Fallback path 6: fast yt-dlp metadata query (YouTube & general video platforms)
-  let infoCookieCtx = null;
   try {
-    infoCookieCtx = prepareYtDlpCookies(clean, TMP_DIR);
-    const uaArgs = isYouTubeUrl(clean) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
-    const child = spawnYtDlp([
-      '--no-playlist',
-      '--no-cache-dir',
-      ...getYtDlpJsRuntimeArgs(),
-      ...infoCookieCtx.args,
-      '--skip-download',
-      ...uaArgs,
-      '--print', '%(title)s',
-      '--print', '%(uploader)s',
-      '--print', '%(thumbnail)s',
-      '--',
+    const isYouTube = isYouTubeUrl(clean);
+    const initialCookieInfo = getCookieSourceConfig(clean);
+    const result = await runYtDlpQueryWithFallback(
       clean,
-    ], { windowsHide: true, env: process.env });
+      ['--skip-download', '--print', '%(title)s', '--print', '%(uploader)s', '--print', '%(thumbnail)s'],
+      { isYouTube, cookieInfo: initialCookieInfo, timeoutMs: 15000 }
+    );
 
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-    }, 15000);
-    child.stdout.on('data', (d) => (stdout += d.toString()));
-    child.stderr.on('data', (d) => (stderr += d.toString()));
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      infoCookieCtx?.cleanup();
-      console.warn('[yt-dlp] /api/info spawn error:', err.message);
-      if (igLoginRestriction) {
-        return res.json({ ok: false, restricted: true, restriction: igLoginRestriction });
-      }
-      return res.json({ ok: false, error: friendlyError(stderr, clean, infoCookieCtx) });
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      infoCookieCtx?.cleanup();
-      if (code === 0) {
-        const lines = stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-        return res.json({
-          ok: true,
-          title: lines[0] || 'Detected Media',
-          author: lines[1] || 'Web Stream',
-          thumbnail: lines[2]?.startsWith('http') ? lines[2] : null,
-        });
-      }
+    if (result.code === 0) {
+      const lines = result.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+      return res.json({
+        ok: true,
+        title: lines[0] || 'Detected Media',
+        author: lines[1] || 'Web Stream',
+        thumbnail: lines[2]?.startsWith('http') ? lines[2] : null,
+      });
+    }
 
-      if (stderr.trim()) {
-        console.warn(`[yt-dlp] /api/info failed (code=${code}) for ${clean}:`, stderr.trim().slice(-600));
-      }
+    const stderr = result.stderr || '';
+    if (stderr.trim()) {
+      console.warn(`[yt-dlp] /api/info failed (code=${result.code}) for ${clean}:`, stderr.trim().slice(-600));
+    }
 
-      // Check if yt-dlp stderr points to any restriction
-      const restriction =
-        classifyRestriction(stderr, clean, infoCookieCtx) ||
-        (youtubeOembedStatus === 401
-          ? classifyRestriction('sign in age-restricted', clean)
-          : youtubeOembedStatus === 404
-          ? classifyRestriction('removed by the uploader', clean)
-          : youtubeOembedStatus === 403
-          ? classifyRestriction('region-restricted', clean)
-          : null);
+    // Check if yt-dlp stderr points to any restriction
+    const restriction =
+      classifyRestriction(stderr, clean, initialCookieInfo) ||
+      (youtubeOembedStatus === 401
+        ? classifyRestriction('sign in age-restricted', clean)
+        : youtubeOembedStatus === 404
+        ? classifyRestriction('removed by the uploader', clean)
+        : youtubeOembedStatus === 403
+        ? classifyRestriction('region-restricted', clean)
+        : null);
 
-      if (restriction) {
-        return res.json({
-          ok: false,
-          restricted: true,
-          restriction,
-        });
-      }
+    if (restriction) {
+      return res.json({
+        ok: false,
+        restricted: true,
+        restriction,
+      });
+    }
 
-      if (igLoginRestriction) {
-        return res.json({
-          ok: false,
-          restricted: true,
-          restriction: igLoginRestriction,
-        });
-      }
+    if (igLoginRestriction) {
+      return res.json({
+        ok: false,
+        restricted: true,
+        restriction: igLoginRestriction,
+      });
+    }
 
-      res.json({ ok: false, error: friendlyError(stderr, clean, infoCookieCtx) });
-    });
-    return;
-  } catch {
-    infoCookieCtx?.cleanup();
-  }
+    return res.json({ ok: false, error: friendlyError(stderr, clean, initialCookieInfo) });
+  } catch {}
 
   if (igLoginRestriction) {
     return res.json({
@@ -2970,6 +3086,7 @@ app.post('/api/filesize', async (req, res) => {
         '--no-warnings',
         '--no-cache-dir',
         ...getYtDlpJsRuntimeArgs(),
+        ...getYtDlpProxyArgs(),
         ...sizeCookieCtx.args,
         '-J',
         '--',
@@ -3240,61 +3357,34 @@ app.post('/api/audio-stream', async (req, res) => {
   }
 
   // 3. Fast yt-dlp -g resolution (~1.5 - 2.5s, no download or transcode)
-  let streamCookieCtx = null;
   try {
-    streamCookieCtx = prepareYtDlpCookies(cleanUrl, TMP_DIR);
-    const uaArgs = isYouTubeUrl(cleanUrl) ? [] : ['--user-agent', GENERIC_YTDLP_UA];
-    const child = spawnYtDlp([
-      '--no-playlist',
-      '--no-cache-dir',
-      ...getYtDlpJsRuntimeArgs(),
-      ...streamCookieCtx.args,
-      ...uaArgs,
-      '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-      '-g',
-      '--',
+    const initialCookieInfo = getCookieSourceConfig(cleanUrl);
+    const result = await runYtDlpQueryWithFallback(
       cleanUrl,
-    ], { windowsHide: true, env: process.env });
-
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-    }, 15000);
-    child.stdout.on('data', (d) => (stdout += d.toString()));
-    child.stderr.on('data', (d) => (stderr += d.toString()));
-    child.on('error', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      streamCookieCtx?.cleanup();
+      ['-f', 'bestaudio[ext=m4a]/bestaudio/best', '-g'],
+      { isYouTube: isYouTubeUrl(cleanUrl), cookieInfo: initialCookieInfo, timeoutMs: 15000 }
+    );
+    const streamUrl = (result.stdout || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('http'));
+    if (result.code === 0 && streamUrl) {
+      audioStreamCache.set(cleanUrl, {
+        streamUrl,
+        expiresAt: Date.now() + 15 * 60 * 1000,
+      });
+      return res.json({ ok: true, streamUrl });
+    }
+    if (result.error) {
       return res.status(500).json({ ok: false, error: 'Stream lookup failed.' });
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      streamCookieCtx?.cleanup();
-      const streamUrl = stdout
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => l.startsWith('http'));
-      if (code === 0 && streamUrl) {
-        audioStreamCache.set(cleanUrl, {
-          streamUrl,
-          expiresAt: Date.now() + 15 * 60 * 1000,
-        });
-        return res.json({ ok: true, streamUrl });
-      }
-      if (stderr.trim()) {
-        console.warn(`[yt-dlp] /api/audio-stream failed (code=${code}) for ${cleanUrl}:`, stderr.trim().slice(-600));
-      }
-      const message = stderr.trim() ? friendlyError(stderr, cleanUrl, streamCookieCtx) : 'Could not resolve audio stream.';
-      return res.status(404).json({ ok: false, error: message });
-    });
+    }
+    const stderr = result.stderr || '';
+    if (stderr.trim()) {
+      console.warn(`[yt-dlp] /api/audio-stream failed (code=${result.code}) for ${cleanUrl}:`, stderr.trim().slice(-600));
+    }
+    const message = stderr.trim() ? friendlyError(stderr, cleanUrl, initialCookieInfo) : 'Could not resolve audio stream.';
+    return res.status(404).json({ ok: false, error: message });
   } catch {
-    streamCookieCtx?.cleanup();
     return res.status(500).json({ ok: false, error: 'Stream lookup failed.' });
   }
 });
@@ -3381,6 +3471,7 @@ export {
   getCookieSourceConfig,
   prepareYtDlpCookies,
   getYtDlpJsRuntimeArgs,
+  getYouTubeStrategies,
 };
 
 // ─── Clean Startup ───────────────────────────────────────────────────────────
@@ -3404,18 +3495,31 @@ if (!process.env.TONEDROP_NO_LISTEN) {
 }
 
 function runYtDlpVersion() {
-  const child = spawnYtDlp(['--version'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const versionChild = spawnYtDlp(['--version'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   let out = '';
-  child.stdout?.on('data', (d) => (out += d));
-  child.on('close', () => {
-    const ytCookies = getCookieSourceConfig('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-    const cookieLabel = ytCookies.malformed
-      ? `malformed (${ytCookies.sourceType})`
-      : ytCookies.configured
-      ? `configured (${ytCookies.sourceType}, auth=${ytCookies.hasAuthCookies}, count=${ytCookies.cookieCount})`
-      : 'none';
-    console.log(
-      `yt-dlp ${out.trim()} (using ${YTDLP}) | ${CONCURRENT_FRAGMENTS} concurrent streams | YouTube cookies: ${cookieLabel} | ytmp3 async engine`
-    );
+  versionChild.stdout?.on('data', (d) => (out += d));
+  versionChild.on('close', () => {
+    ytdlpCapabilities.version = out.trim() || null;
+    const impChild = spawnYtDlp(['--list-impersonate-targets'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let impOut = '';
+    impChild.stdout?.on('data', (d) => (impOut += d));
+    impChild.on('error', () => {});
+    impChild.on('close', () => {
+      ytdlpCapabilities.chromeImpersonate = impOut
+        .split(/\r?\n/)
+        .some((line) => /^\s*chrome\b/i.test(line) && !/unavailable/i.test(line));
+      const ytCookies = getCookieSourceConfig('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+      const cookieLabel = ytCookies.malformed
+        ? `malformed (${ytCookies.sourceType})`
+        : ytCookies.configured
+        ? `configured (${ytCookies.sourceType}, auth=${ytCookies.hasAuthCookies}, count=${ytCookies.cookieCount})`
+        : 'none';
+      console.log(
+        `yt-dlp ${ytdlpCapabilities.version || 'unknown'} (using ${YTDLP}, chromeImpersonate=${ytdlpCapabilities.chromeImpersonate}) | ${CONCURRENT_FRAGMENTS} concurrent streams | YouTube cookies: ${cookieLabel} | ytmp3 async engine`
+      );
+    });
   });
 }
